@@ -1,0 +1,11 @@
+services:
+  claude-avatar-relay:
+    build: .
+    container_name: claude-avatar-relay
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "8780:8780"   # your tunnel or reverse proxy -> http://localhost:8780
+    volumes:
+      - ./relay.py:/app/relay.py:ro   # code read from this folder: a restart picks up changes, no rebuild
+      - ./data:/app/data              # Lapinou's memory (memoire.json)

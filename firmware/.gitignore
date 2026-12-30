@@ -1,0 +1,11 @@
+build/
+managed_components/
+sdkconfig
+sdkconfig.old
+sdkconfig *
+secrets/*
+!secrets/*.example
+*.log
+*.tdv
+.DS_Store
+__pycache__/

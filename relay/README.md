@@ -1,0 +1,71 @@
+# Relais de Lapinoo
+
+Relie la montre à un agent conversationnel ElevenLabs dont le cerveau est un LLM (Claude Sonnet par défaut). Le
+relais tourne dans Docker sur une machine toujours allumée (un NAS, un mini-PC…), écoute sur le port 8780 et garde
+toutes les clés : la montre ne connaît que l'adresse du relais et un jeton d'appareil.
+
+```
+montre ──wss──▶ tunnel / reverse proxy ──▶ relais (Docker, :8780) ──▶ agent ElevenLabs (STT, LLM, TTS)
+                                              │
+                                              ├─ recherche web (Tavily, Brave ou Exa)
+                                              ├─ emails (Himalaya, IMAP/SMTP), agenda et contacts iCloud (CalDAV/CardDAV)
+                                              ├─ mémoire de Lapinou (data/memoire.json)
+                                              └─ cadres Zoetrope sur le réseau local (SSH, optionnel)
+```
+
+## Installation
+
+1. Copie ce dossier sur le serveur, puis `cp .env.example .env`. Remplis au moins `ELEVENLABS_API_KEY` et
+   `OWNER_NAME` (le prénom de la personne avec qui Lapinou vit).
+2. Crée l'agent : `python3 setup_agent.py`. Le script crée un agent en français, PCM 16 kHz en entrée et en sortie,
+   et écrit `ELEVENLABS_AGENT_ID` et un `DEVICE_TOKEN` aléatoire dans `.env`, sans afficher de secret.
+   `python3 setup_agent.py --list` affiche les voix et les LLM disponibles.
+3. Démarre le relais : `docker compose up -d --build`. Vérifie avec `curl http://localhost:8780/health`.
+4. Donne à l'agent ses outils et ses règles (jeux, histoires, météo, emails…) :
+   `docker exec -i claude-avatar-relay python - < ../tools/agent_tools.py`. Relance-le après chaque changement de
+   `OWNER_NAME`, `HOME_CITY` ou `ZOETROPES`.
+5. Rends le relais joignable par la montre en `wss://` : un tunnel (Cloudflare Tunnel, Tailscale Funnel…) ou un
+   reverse proxy avec un certificat, vers `http://localhost:8780`. Sur le réseau local seul, `ws://<ip>:8780/ws`
+   suffit.
+
+Le relais refuse toute connexion sans l'en-tête `X-Device-Token` égal à `DEVICE_TOKEN`. Derrière Cloudflare Access,
+la montre envoie aussi `CF-Access-Client-Id` et `CF-Access-Client-Secret` (jeton de service), vérifiés par Cloudflare.
+
+`relay.py` est monté en lecture seule dans le conteneur : après une modification, `docker restart claude-avatar-relay`
+suffit, sans reconstruire l'image.
+
+## Tester sans la montre
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install aiohttp sounddevice
+.venv/bin/python talk.py                         # RELAY_URL de .env
+.venv/bin/python talk.py ws://<ip>:8780/ws       # directement sur le réseau local
+```
+
+Le chemin est celui de la montre (jeton, relais, agent). Le micro est coupé pendant que Lapinou parle : un casque
+évite l'écho.
+
+## Protocole montre ⇄ relais (`/ws`)
+
+- En-têtes : `X-Device-Token`, et `CF-Access-Client-Id` / `CF-Access-Client-Secret` derrière Cloudflare Access.
+- Trames binaires : PCM16 LE, 16 kHz mono, 20 ms (640 octets), dans les deux sens.
+- Du relais vers la montre (JSON) : `state` (`listening` | `thinking` | `speaking`), `interrupt` (vider le tampon de
+  lecture), `user_text`, `agent_text`, `activity` (`read` | `act` | `zoe`), `tool` (outil exécuté par la montre),
+  `ready`, `error`.
+- De la montre vers le relais (JSON) : `hello`, `text` (message tapé), `tool_result`, `sleep` / `wake`.
+
+## Mémoire et compagnon
+
+- Lapinou retient qui lui parle et quelques dizaines d'infos par personne (outils `memoriser`, `oublier`,
+  `souvenirs`, `changer_utilisateur`, `langue`) dans `data/memoire.json`, un fichier lisible et modifiable à la main.
+- Il parle français ou anglais selon la personne, et retient sa langue.
+- La première phrase varie selon le temps écoulé depuis la dernière discussion. Après une longue pause, il vérifie
+  qui l'a réveillé ; si c'est `OWNER_NAME`, il reçoit le prochain rendez-vous et le dernier email pour en parler.
+  `VARIED_GREETING=0` garde la phrase fixe de l'agent.
+- L'agent doit autoriser le remplacement de la première phrase et de la langue (`agent_tools.py` l'active).
+
+## Cadres Zoetrope (optionnel)
+
+Avec `ZOETROPES=nom=ip,…` dans `.env`, Lapinou pilote des cadres photo Zoetrope par SSH (utilisateur `admin`) : il
+dépose une commande JSON dans leur file d'attente. Mets une clé dédiée dans `data/ssh/zoe_ed25519`, sa clé publique
+dans les `authorized_keys` des cadres, et leurs clés d'hôte dans `data/ssh/known_hosts`.

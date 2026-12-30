@@ -1,0 +1,29 @@
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+#define UI_NLEVELS 5
+#define UI_ACT_SLEEP UI_NLEVELS   // index returned by ui_hit_volume for the Dodo pill
+typedef struct { int x, y; } ui_tap_t;
+void ui_init(void);                 // after audio_start (shares its I2C bus)
+bool ui_get_tap(ui_tap_t *t, int wait_ms);
+void ui_fake_tap(int x, int y);   // a tap from the USB console (tests)
+bool ui_tap_pending(void);
+int64_t ui_last_touch_us(void);   // esp_timer time of the last touch
+int ui_level(void);
+void ui_set_level(int lvl, bool save);
+void ui_draw_volume(uint16_t *fb, int stride);
+int ui_hit_volume(int x, int y);   // 0..4 volume, UI_ACT_SLEEP, or -1 outside the pills
+// speech bubble over the rabbit (lines centred; '|' toggles the highlight colour); NULL removes it
+void ui_bubble_set(const char *const *lines, int n);
+// display loop, after a frame was drawn into fb: puts the bubble back on top and grows the rectangle to push
+void ui_bubble_apply(uint16_t *fb, int stride, int *x0, int *y0, int *x1, int *y1);
+// settings screens, opened by a tap on the laptop: runs until Back, a timeout or an action for the caller
+typedef struct {
+    int (*bright_get)(void);
+    void (*bright_set)(int pct);
+    int (*batt_pct)(void);
+    int (*batt_ma)(void);
+    void (*push)(void);   // send the whole framebuffer to the panel
+} ui_hooks_t;
+enum { UI_DONE = 0, UI_SLEEP, UI_POWEROFF, UI_WIFI_NEW };
+int ui_settings(uint16_t *fb, int stride, const ui_hooks_t *h);

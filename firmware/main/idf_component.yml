@@ -1,0 +1,6 @@
+dependencies:
+  idf: ">=5.5"
+  espressif/esp_lcd_st77916: "^2.0.1"
+  espressif/esp_new_jpeg: "0.6.1"
+  espressif/esp-sr: "^2.1.0"
+  espressif/esp_websocket_client: "^1.4.0"

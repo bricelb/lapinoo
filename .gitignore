@@ -1,0 +1,21 @@
+# secrets and generated config: never commit
+.env
+*.env
+!*.env.example
+secrets/*
+!secrets/*.example
+data/
+*.bin
+# media packs (big, distributed separately)
+*.tdv
+*.pcm
+*.mp4
+# build output
+build/
+managed_components/
+sdkconfig
+sdkconfig.old
+__pycache__/
+.venv/
+.DS_Store
+*.log

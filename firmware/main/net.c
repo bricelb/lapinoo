@@ -1,0 +1,980 @@
+// Wi-Fi station + WebSocket link to the relay.
+// Config lives in NVS namespace "cfg" (written from the Mac by tools/make_cfg.py, never in the source):
+//   wifi_ssid, wifi_pass, relay_url, cf_id, cf_secret, dev_token
+// Uplink: 20 ms AEC-cleaned PCM16 frames (640 B). Downlink: PCM16 frames -> speaker ring, JSON -> state.
+
+#include <string.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <stdlib.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "freertos/idf_additions.h"
+#include "esp_log.h"
+#include "esp_wifi.h"
+#include "esp_http_server.h"
+#include "esp_mac.h"
+#include "esp_system.h"
+#include "ui.h"
+#include "esp_event.h"
+#include "esp_netif.h"
+#include "nvs.h"
+#include "esp_heap_caps.h"
+#include "esp_crt_bundle.h"
+#include "esp_timer.h"
+#include "driver/gpio.h"
+#include "driver/usb_serial_jtag.h"
+#include "motion.h"
+int batt_mv(void), batt_pct(void), batt_ma(void);   // main.c (BQ27220 gauge)
+#include "lwip/sockets.h"
+#include "esp_websocket_client.h"
+#include "cJSON.h"
+#include "audio.h"
+#include "net.h"
+#include "tools.h"
+
+static const char *TAG = "net";
+
+#define FRAME_BYTES 640
+
+volatile int g_link_state = LINK_OFFLINE;
+static esp_websocket_client_handle_t s_ws;
+static volatile bool s_ws_up;
+static QueueHandle_t s_up;   // uplink frames
+static char *s_headers;
+static volatile uint32_t s_rx_audio;
+static volatile int64_t s_last_activity;   // last real speech (either side)
+static volatile bool s_session;            // a conversation is open (button pressed)
+static volatile bool s_end_req, s_open_req;
+volatile bool g_sleep, g_wake_req;
+static volatile bool s_wifi_off;   // stopped on purpose while asleep
+
+static char *cfg_str(nvs_handle_t h, const char *key)
+{
+    size_t len = 0;
+    if (nvs_get_str(h, key, NULL, &len) != ESP_OK || len == 0) return NULL;
+    char *v = malloc(len);
+    nvs_get_str(h, key, v, &len);
+    return v;
+}
+
+// ---------------------------------------------------------------- uplink
+static void on_mic_frame(const int16_t *pcm, int samples)
+{
+    if (!s_ws_up) return;
+    {   // the user talking (echo-cancelled mic, nothing playing) keeps the conversation open, like the agent's speech
+        static int loud;
+        int64_t e = 0;
+        for (int i = 0; i < samples; i++) e += (int32_t)pcm[i] * pcm[i];
+        if (audio_play_buffered_ms() == 0 && e / samples > 600 * 600) { if (++loud >= 5) s_last_activity = esp_timer_get_time(); }
+        else loud = 0;
+    }
+    static uint8_t tmp[FRAME_BYTES];
+    memcpy(tmp, pcm, FRAME_BYTES);
+    xQueueSend(s_up, tmp, 0);   // drop if the link is congested
+}
+
+// link quality for the current conversation, sent to the relay every 10 s (bench without the USB cable)
+static int s_st_gap_max, s_st_gaps, s_st_up_max;
+static int s_moves, s_roams;   // since boot
+static unsigned s_st_ur0;
+
+#define UP_BATCH 4   // 80 ms per WebSocket message: fewer, larger writes
+static void uplink_task(void *arg)
+{
+    uint8_t *f = heap_caps_malloc(FRAME_BYTES * UP_BATCH, MALLOC_CAP_SPIRAM);
+    int n = 0, drops = 0;
+    for (;;) {
+        xQueueReceive(s_up, f + n * FRAME_BYTES, portMAX_DELAY);
+        if (++n < UP_BATCH) continue;
+        n = 0;
+        if (s_ws_up && esp_websocket_client_is_connected(s_ws)) {
+            int64_t t0 = esp_timer_get_time();
+            if (esp_websocket_client_send_bin(s_ws, (const char *)f, FRAME_BYTES * UP_BATCH, pdMS_TO_TICKS(5000)) < 0 && drops++ < 5)
+                ESP_LOGW(TAG, "uplink send failed");
+            int64_t dt = esp_timer_get_time() - t0;
+            static int64_t mx, sum; static int cnt;
+            sum += dt; if (dt > mx) mx = dt;
+            if (dt / 1000 > s_st_up_max) s_st_up_max = dt / 1000;
+            if (++cnt == 60) { ESP_LOGI(TAG, "uplink send avg %.1f ms max %.1f ms", sum / 1000.0 / cnt, mx / 1000.0); mx = sum = 0; cnt = 0; }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- downlink
+static void send_ring_text(void)
+{
+    g_ring_pending = false;
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "type", "text");
+    cJSON_AddStringToObject(o, "text", g_ring_text);
+    char *js = cJSON_PrintUnformatted(o);
+    esp_websocket_client_send_text(s_ws, js, strlen(js), pdMS_TO_TICKS(1000));
+    free(js); cJSON_Delete(o);
+}
+
+static void on_json(const char *txt, int len)
+{
+    cJSON *m = cJSON_ParseWithLength(txt, len);
+    if (!m) return;
+    const char *type = cJSON_GetStringValue(cJSON_GetObjectItem(m, "type"));
+    if (!type) { cJSON_Delete(m); return; }
+    if (!strcmp(type, "state")) {
+        const char *v = cJSON_GetStringValue(cJSON_GetObjectItem(m, "value"));
+        if (v) {
+            if (!strcmp(v, "listening")) g_link_state = LINK_LISTENING;
+            else if (!strcmp(v, "thinking")) g_link_state = LINK_THINKING;
+            else if (!strcmp(v, "speaking")) g_link_state = LINK_SPEAKING;
+            else g_link_state = LINK_IDLE;
+            ESP_LOGI(TAG, "state %s | speech received so far %.1f s, buffered %d ms", v, s_rx_audio / 32000.0, audio_play_buffered_ms());
+        }
+    } else if (!strcmp(type, "activity")) {   // the relay runs a tool: reading (emails, web, agenda) or acting
+        const char *v = cJSON_GetStringValue(cJSON_GetObjectItem(m, "value"));
+        g_activity = v && !strcmp(v, "read") ? ACTIVITY_READ : v && (!strcmp(v, "act") || !strcmp(v, "zoe")) ? ACTIVITY_ACT : ACTIVITY_NONE;
+        g_activity_t = esp_timer_get_time();
+        if (v && !strcmp(v, "zoe")) g_zoe_t = g_activity_t;   // Zoetropes: painting at the easel
+    } else if (!strcmp(type, "interrupt")) {
+        audio_play_flush();
+        ESP_LOGI(TAG, "interrupt: playback flushed");
+    } else if (!strcmp(type, "user_text") || !strcmp(type, "agent_text")) {
+        const char *t = cJSON_GetStringValue(cJSON_GetObjectItem(m, "text"));
+        ESP_LOGI(TAG, "%s: %s", type[0] == 'u' ? "you" : "agent", t ? t : "");
+        if (t && strcmp(t, "...")) s_last_activity = esp_timer_get_time();
+    } else if (!strcmp(type, "ready")) {
+        ESP_LOGI(TAG, "conversation ready");
+        g_link_state = LINK_LISTENING;
+        if (g_ring_pending) send_ring_text();   // an alarm opened this conversation: have the agent announce it
+    } else if (!strcmp(type, "tool")) {
+        const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(m, "id"));
+        const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(m, "name"));
+        char res[400];
+        bool ok = name && tools_run(name, cJSON_GetObjectItem(m, "params"), res, sizeof(res));
+        if (!name) snprintf(res, sizeof(res), "nom d'outil manquant");
+        ESP_LOGI(TAG, "tool %s -> %s%s", name ? name : "?", ok ? "" : "ERROR ", res);
+        s_last_activity = esp_timer_get_time();
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "type", "tool_result");
+        cJSON_AddStringToObject(o, "id", id ? id : "");
+        cJSON_AddStringToObject(o, "result", res);
+        cJSON_AddBoolToObject(o, "is_error", !ok);
+        char *js = cJSON_PrintUnformatted(o);
+        esp_websocket_client_send_text(s_ws, js, strlen(js), pdMS_TO_TICKS(1000));
+        free(js); cJSON_Delete(o);
+    } else if (!strcmp(type, "end")) {
+        ESP_LOGI(TAG, "agent ended the conversation");
+        s_end_req = true;   // closed by session_task (cannot stop the client from its own task)
+    } else if (!strcmp(type, "error")) {
+        const char *t = cJSON_GetStringValue(cJSON_GetObjectItem(m, "message"));
+        ESP_LOGE(TAG, "relay error: %s", t ? t : "?");
+    }
+    cJSON_Delete(m);
+}
+
+static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    esp_websocket_event_data_t *d = data;
+    static char *txt; static int txt_len;
+    switch (id) {
+    case WEBSOCKET_EVENT_CONNECTED: {
+        // Disable Nagle: with the peer's delayed ACK, each 2-segment uplink write otherwise waits ~70 ms,
+        // and the client lock held meanwhile starves the downlink. The relay socket is our only TCP socket.
+        int nd = 0;
+        for (int fd = LWIP_SOCKET_OFFSET; fd < LWIP_SOCKET_OFFSET + CONFIG_LWIP_MAX_SOCKETS; fd++) {
+            int one = 1, type = 0; socklen_t tl = sizeof(type);
+            if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) == 0 && type == SOCK_STREAM &&
+                setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0) nd++;
+        }
+        ESP_LOGI(TAG, "relay connected (TCP_NODELAY on %d socket%s)", nd, nd == 1 ? "" : "s");
+        wifi_ap_record_t ap = {0};
+        esp_wifi_sta_get_ap_info(&ap);
+        char hello[96];
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"avatar-fw 0.1\",\"rssi\":%d}", ap.rssi);
+        esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
+        g_link_state = LINK_IDLE;
+        s_ws_up = true;
+        break;
+    }
+    case WEBSOCKET_EVENT_DISCONNECTED:
+    case WEBSOCKET_EVENT_CLOSED:
+        if (s_ws_up) ESP_LOGW(TAG, "relay disconnected");
+        s_ws_up = false;
+        g_link_state = LINK_OFFLINE;
+        audio_play_flush();
+        break;
+    case WEBSOCKET_EVENT_ERROR:
+        ESP_LOGW(TAG, "websocket error (handshake status %d)", d ? d->error_handle.esp_ws_handshake_status_code : 0);
+        break;
+    case WEBSOCKET_EVENT_DATA:
+        if (d->op_code == 0x2 || (d->op_code == 0x0 && !txt)) {          // binary (or its continuation)
+            audio_play_write(d->data_ptr, d->data_len);
+            s_rx_audio += d->data_len;
+            s_last_activity = esp_timer_get_time();
+            {   // downlink jitter: gaps between speech packets while the agent is talking
+                static int64_t last; int64_t now = esp_timer_get_time();
+                if (last && now - last > 150000 && now - last < 2000000) {
+                    int g = (int)((now - last) / 1000);
+                    if (g > s_st_gap_max) s_st_gap_max = g;
+                    if (g > 300) s_st_gaps++;
+                }
+                if (last && now - last > 150000 && now - last < 2000000)
+                    ESP_LOGW(TAG, "downlink gap %d ms (buffered %d ms)", (int)((now - last) / 1000), audio_play_buffered_ms());
+                last = now;
+            }
+        } else if (d->op_code == 0x1 || (d->op_code == 0x0 && txt)) {   // text, possibly fragmented
+            if (d->payload_offset == 0) { free(txt); txt = malloc(d->payload_len + 1); txt_len = 0; }
+            if (txt && txt_len + d->data_len <= d->payload_len) { memcpy(txt + txt_len, d->data_ptr, d->data_len); txt_len += d->data_len; }
+            if (txt && txt_len >= d->payload_len) { txt[txt_len] = 0; on_json(txt, txt_len); free(txt); txt = NULL; }
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+// ---------------------------------------------------------------- wifi
+// Known networks: the ones added from the setup page (NVS "wifi", newest first) and the one or two written
+// by make_cfg.py ("cfg"). At start and on waking the watch scans and joins the strongest known network in
+// range. When none is in range, or joining keeps failing, it opens its own network LAPINOO-XXXX with a setup
+// page at http://192.168.4.1 (see "setup portal" below) and Lapinou shows how to join it in a bubble.
+#define MAX_NETS 6
+#define MAX_SAVED 4
+static char *s_ssid[MAX_NETS], *s_pass[MAX_NETS];
+static int s_nnets;
+static int s_vis[MAX_NETS], s_nvis, s_vi;   // known networks in range (strongest first), the one in use
+static int s_fail, s_fail_run;              // failures in a row: on this network, since this join began
+static bool s_joined;                       // got an address since this join began
+static volatile bool s_portal;
+static wifi_ap_record_t *s_aps;             // last scan, strongest first, one entry per name
+static uint16_t s_naps;
+static void portal_start(void);
+
+static void wifi_use(int i)
+{
+    wifi_config_t sta = {0};
+    strlcpy((char *)sta.sta.ssid, s_ssid[i], sizeof(sta.sta.ssid));
+    if (s_pass[i]) strlcpy((char *)sta.sta.password, s_pass[i], sizeof(sta.sta.password));
+    sta.sta.threshold.authmode = s_pass[i] && *s_pass[i] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+    // several access points share the SSID: scan every channel and join the strongest (the default joins the
+    // first one found, which gave -77..-83 dBm). 802.11k/v stay off: they cost internal RAM that TLS needs
+    sta.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    sta.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+    esp_wifi_set_config(WIFI_IF_STA, &sta);
+    ESP_LOGI(TAG, "wifi: trying %s", s_ssid[i]);
+}
+
+static void wifi_scan(void)
+{
+    wifi_scan_config_t sc = {.show_hidden = false};
+    uint16_t n = 0;
+    if (esp_wifi_scan_start(&sc, true) != ESP_OK || esp_wifi_scan_get_ap_num(&n) != ESP_OK) { s_naps = 0; return; }
+    if (n > 30) n = 30;
+    wifi_ap_record_t *ap = heap_caps_calloc(n ? n : 1, sizeof(*ap), MALLOC_CAP_SPIRAM);
+    if (!ap) { esp_wifi_clear_ap_list(); s_naps = 0; return; }
+    esp_wifi_scan_get_ap_records(&n, ap);
+    for (int i = 1; i < n; i++)   // strongest first
+        for (int j = i; j > 0 && ap[j].rssi > ap[j - 1].rssi; j--) { wifi_ap_record_t t = ap[j]; ap[j] = ap[j - 1]; ap[j - 1] = t; }
+    int k = 0;   // one entry per name (mesh networks have several access points)
+    for (int i = 0; i < n; i++) {
+        if (!ap[i].ssid[0]) continue;
+        bool dup = false;
+        for (int j = 0; j < k && !dup; j++) dup = !strcmp((char *)ap[j].ssid, (char *)ap[i].ssid);
+        if (!dup) ap[k++] = ap[i];
+    }
+    wifi_ap_record_t *old = s_aps;
+    s_aps = ap; s_naps = k;
+    free(old);
+    ESP_LOGI(TAG, "wifi: %d networks in range", k);
+}
+
+static int known_in_range(void)
+{
+    s_nvis = 0;
+    for (int a = 0; a < s_naps && s_nvis < MAX_NETS; a++)
+        for (int i = 0; i < s_nnets; i++)
+            if (!strcmp((char *)s_aps[a].ssid, s_ssid[i]) && s_nvis < MAX_NETS) s_vis[s_nvis++] = i;   // every entry of that name, newest first
+    return s_nvis;
+}
+
+// scan, then join the strongest known network in range, or open the setup network
+static void wifi_begin_task(void *arg)
+{
+    wifi_scan();
+    if (!s_wifi_off && !s_portal) {
+        if (!known_in_range()) {
+            ESP_LOGW(TAG, "wifi: no known network in range");
+            portal_start();
+        } else {
+            s_vi = 0; s_fail = s_fail_run = 0; s_joined = false;
+            wifi_use(s_vis[0]);
+            esp_wifi_connect();
+        }
+    }
+    vTaskDelete(NULL);
+}
+
+static void wifi_begin(void) { xTaskCreatePinnedToCore(wifi_begin_task, "wifijoin", 4096, NULL, 4, NULL, 0); }
+
+static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        if (s_wifi_off || s_portal) return;   // stopped on purpose (asleep), or showing the setup network
+        ESP_LOGW(TAG, "wifi disconnected, retrying");
+        // never joined since this start: the password is probably wrong, or the network is gone
+        if (!s_joined && ++s_fail_run >= 4 * s_nvis + 4) { ESP_LOGW(TAG, "wifi: cannot join"); portal_start(); return; }
+        if (++s_fail >= 3 && s_nvis > 1) { s_fail = 0; s_vi = (s_vi + 1) % s_nvis; wifi_use(s_vis[s_vi]); }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        esp_wifi_connect();
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *e = data;
+        s_fail = s_fail_run = 0; s_joined = true;
+        ESP_LOGI(TAG, "wifi up, ip " IPSTR " | internal free %u KB, largest block %u KB", IP2STR(&e->ip_info.ip),
+                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024), (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
+        if (s_ws && s_session && !esp_websocket_client_is_connected(s_ws)) esp_websocket_client_start(s_ws);
+    }
+}
+
+// ---------------------------------------------------------------- setup portal
+// Open network LAPINOO-XXXX (last MAC bytes). Every name lookup answers 192.168.4.1, and every page but the
+// setup one redirects there, so phones show the page by themselves when they join. Submitting saves the
+// network (first in the list) and restarts the watch, which then joins it.
+static httpd_handle_t s_httpd;
+static char s_ap_name[20];
+static bool s_portal_keep;   // opened from the settings (or USB) while online: closes itself when unused
+
+static void nets_load(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("wifi", NVS_READONLY, &h) != ESP_OK) return;
+    for (int i = 0; i < MAX_SAVED && s_nnets < MAX_NETS; i++) {
+        char k[4] = {'s', '0' + i, 0}, kp[4] = {'p', '0' + i, 0};
+        char *ss = cfg_str(h, k);
+        if (!ss) break;
+        s_ssid[s_nnets] = ss; s_pass[s_nnets] = cfg_str(h, kp); s_nnets++;
+    }
+    nvs_close(h);
+}
+
+static bool nets_save(const char *ssid, const char *pass)
+{
+    char *os[MAX_SAVED] = {0}, *op[MAX_SAVED] = {0};
+    nvs_handle_t h;
+    if (nvs_open("wifi", NVS_READWRITE, &h) != ESP_OK) return false;
+    int n = 0;
+    for (int i = 0; i < MAX_SAVED; i++) {
+        char k[4] = {'s', '0' + i, 0}, kp[4] = {'p', '0' + i, 0};
+        char *ss = cfg_str(h, k);
+        if (!ss) break;
+        if (!strcmp(ss, ssid)) { free(ss); continue; }   // same name: replaced by the new one
+        os[n] = ss; op[n] = cfg_str(h, kp); n++;
+    }
+    nvs_erase_all(h);
+    nvs_set_str(h, "s0", ssid); nvs_set_str(h, "p0", pass);
+    for (int i = 0; i < n && i < MAX_SAVED - 1; i++) {
+        char k[4] = {'s', '1' + i, 0}, kp[4] = {'p', '1' + i, 0};
+        nvs_set_str(h, k, os[i]); nvs_set_str(h, kp, op[i] ? op[i] : "");
+    }
+    esp_err_t e = nvs_commit(h);
+    nvs_close(h);
+    for (int i = 0; i < n; i++) { free(os[i]); free(op[i]); }
+    return e == ESP_OK;
+}
+
+static const char PAGE_HEAD[] =
+    "<!DOCTYPE html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+    "<title>Lapinoo Wi-Fi</title><style>"
+    "body{font-family:-apple-system,system-ui,sans-serif;background:#fbf6ee;color:#4b3228;margin:0 auto;padding:22px;max-width:440px}"
+    "h1{font-size:24px;margin:4px 0 14px}h2{font-size:17px;margin:26px 0 6px}"
+    "label{display:block;margin:14px 0 6px;font-weight:600}"
+    "input{width:100%;box-sizing:border-box;font-size:17px;padding:12px;border:2px solid #dcc8b6;border-radius:12px;background:#fff;color:inherit}"
+    "button{margin-top:20px;width:100%;font-size:18px;padding:14px;border:0;border-radius:12px;background:#c8643f;color:#fff;font-weight:700}"
+    "ul{list-style:none;padding:0;margin:0}li{display:flex;justify-content:space-between;gap:10px;padding:13px 14px;margin:7px 0;"
+    "background:#fff;border-radius:12px;border:1px solid #eadccc;cursor:pointer}li span{overflow-wrap:anywhere}"
+    "small{color:#a08876;white-space:nowrap}.c{font-weight:400;display:flex;gap:8px;align-items:center}.c input{width:auto}"
+    "a{color:#c8643f}p{line-height:1.45}</style></head><body>";
+
+static void html_esc(char *d, size_t n, const char *s)
+{
+    size_t k = 0;
+    for (; *s && k + 7 < n; s++) {
+        const char *r = *s == '&' ? "&amp;" : *s == '<' ? "&lt;" : *s == '>' ? "&gt;" : *s == '"' ? "&quot;" : *s == '\'' ? "&#39;" : NULL;
+        if (r) { strcpy(d + k, r); k += strlen(r); } else d[k++] = *s;
+    }
+    d[k] = 0;
+}
+
+static esp_err_t page_root(httpd_req_t *req)
+{
+    char q[16];
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK && strstr(q, "scan")) wifi_scan();
+    size_t cap = 6000 + s_naps * 400;
+    char *b = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM);
+    if (!b) return httpd_resp_send_500(req);
+    int n = snprintf(b, cap, "%s<h1>Lapinoo Wi-Fi</h1><form method=post action=/save>"
+                     "<label for=s>SSID</label><input id=s name=s maxlength=32 autocapitalize=none autocorrect=off spellcheck=false required>"
+                     "<label for=p>Password</label><input id=p name=p type=password maxlength=63>"
+                     "<label class=c><input type=checkbox onclick=\"p.type=this.checked?'text':'password'\">Show password</label>"
+                     "<button type=submit>Submit</button></form><h2>Nearby networks</h2><ul>", PAGE_HEAD);
+    for (int i = 0; i < s_naps && n < (int)cap - 400; i++) {
+        char e[200];
+        html_esc(e, sizeof(e), (char *)s_aps[i].ssid);
+        int r = s_aps[i].rssi, bars = r > -55 ? 4 : r > -67 ? 3 : r > -78 ? 2 : 1;
+        static const char *const sig[5] = {"", "\u25CF\u25CB\u25CB\u25CB", "\u25CF\u25CF\u25CB\u25CB", "\u25CF\u25CF\u25CF\u25CB", "\u25CF\u25CF\u25CF\u25CF"};
+        n += snprintf(b + n, cap - n, "<li data-s=\"%s\"><span>%s</span><small>%s%s</small></li>", e, e,
+                      s_aps[i].authmode == WIFI_AUTH_OPEN ? "" : "\U0001F512 ", sig[bars]);
+    }
+    n += snprintf(b + n, cap - n, "</ul><p><a href='/?scan=1'>Refresh the list</a></p>"
+                  "<script>document.querySelectorAll('li').forEach(e=>e.onclick=()=>{s.value=e.dataset.s;p.focus()})</script></body></html>");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_send(req, b, n);
+    free(b);
+    return ESP_OK;
+}
+
+static void url_decode(char *s)
+{
+    char *d = s;
+    for (; *s; s++) {
+        if (*s == '+') *d++ = ' ';
+        else if (*s == '%' && s[1] && s[2]) { char h[3] = {s[1], s[2], 0}; *d++ = (char)strtol(h, NULL, 16); s += 2; }
+        else *d++ = *s;
+    }
+    *d = 0;
+}
+
+static bool form_field(const char *body, const char *key, char *out, size_t n)
+{
+    size_t kl = strlen(key);
+    for (const char *p = body; p && *p; p = strchr(p, '&') ? strchr(p, '&') + 1 : NULL) {
+        if (!strncmp(p, key, kl) && p[kl] == '=') {
+            const char *v = p + kl + 1, *e = strchr(v, '&');
+            size_t l = e ? (size_t)(e - v) : strlen(v);
+            if (l >= n) l = n - 1;
+            memcpy(out, v, l); out[l] = 0;
+            url_decode(out);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void restart_cb(void *arg) { esp_restart(); }
+
+static esp_err_t page_save(httpd_req_t *req)
+{
+    char body[400] = "", ssid[100] = "", pass[200] = "", msg[480];
+    int got = 0, len = req->content_len < sizeof(body) - 1 ? req->content_len : sizeof(body) - 1;
+    while (got < len) { int r = httpd_req_recv(req, body + got, len - got); if (r <= 0) break; got += r; }
+    body[got] = 0;
+    form_field(body, "s", ssid, sizeof(ssid));
+    form_field(body, "p", pass, sizeof(pass));
+    size_t sl = strlen(ssid), pl = strlen(pass);
+    const char *err = !sl || sl > 32 ? "Please enter the network name (SSID)." :
+                      pl && (pl < 8 || pl > 63) ? "A Wi-Fi password has 8 to 63 characters." : NULL;
+    bool ok = !err && nets_save(ssid, pass);
+    char e[200];
+    html_esc(e, sizeof(e), ssid);
+    if (ok) snprintf(msg, sizeof(msg), "<h1>Thank you!</h1><p>Lapinoo restarts and joins <b>%s</b>. "
+                     "If it cannot, its own network LAPINOO comes back in about a minute.</p>", e);
+    else snprintf(msg, sizeof(msg), "<h1>Oops</h1><p>%s</p><p><a href='/'>Back</a></p>", err ? err : "Could not save.");
+    httpd_resp_sendstr_chunk(req, PAGE_HEAD);
+    httpd_resp_sendstr_chunk(req, msg);
+    httpd_resp_sendstr_chunk(req, "</body></html>");
+    httpd_resp_sendstr_chunk(req, NULL);
+    if (ok) {
+        ESP_LOGI(TAG, "setup: network %s saved, restarting", ssid);
+        static esp_timer_handle_t t;
+        esp_timer_create_args_t ta = {.callback = restart_cb, .name = "restart"};
+        if (!t) esp_timer_create(&ta, &t);
+        esp_timer_start_once(t, 2000000);
+    }
+    return ESP_OK;
+}
+
+static esp_err_t page_redirect(httpd_req_t *req)
+{
+    httpd_resp_set_status(req, "302 Found");
+    httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/");
+    httpd_resp_send(req, NULL, 0);
+    return ESP_OK;
+}
+
+// every A query gets 192.168.4.1; while nobody uses the setup network, look for a known one every 2 min
+static void dns_task(void *arg)
+{
+    int sk = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(53), .sin_addr.s_addr = htonl(INADDR_ANY)};
+    bind(sk, (struct sockaddr *)&a, sizeof(a));
+    struct timeval tv = {.tv_sec = 1};
+    setsockopt(sk, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    uint8_t b[512];
+    int64_t next_look = esp_timer_get_time() + 120000000;
+    for (;;) {
+        struct sockaddr_in from;
+        socklen_t fl = sizeof(from);
+        int n = recvfrom(sk, b, sizeof(b) - 16, 0, (struct sockaddr *)&from, &fl);
+        if (n > 12 && s_portal && !(b[2] & 0x80) && b[4] == 0 && b[5] == 1) {   // a query with one question
+            int q = 12;
+            while (q < n && b[q]) q += b[q] + 1;
+            q += 5;                                                            // end byte, type, class
+            if (q <= n) {
+                bool is_a = b[q - 4] == 0 && b[q - 3] == 1;
+                b[2] = 0x81; b[3] = 0x80;                                     // response, no error
+                b[6] = 0; b[7] = is_a; b[8] = b[9] = b[10] = b[11] = 0;
+                n = q;
+                if (is_a) {
+                    static const uint8_t ans[16] = {0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 192, 168, 4, 1};
+                    memcpy(b + n, ans, 16); n += 16;
+                }
+                sendto(sk, b, n, 0, (struct sockaddr *)&from, fl);
+            }
+        }
+        if (s_portal && esp_timer_get_time() > next_look) {
+            next_look = esp_timer_get_time() + 120000000;
+            wifi_sta_list_t l = {0};
+            if (esp_wifi_ap_get_sta_list(&l) == ESP_OK && l.num == 0 && s_portal_keep) {
+                ESP_LOGI(TAG, "setup: nobody joined, closing the setup network");
+                s_portal = false; s_portal_keep = false;
+                esp_wifi_set_mode(WIFI_MODE_STA);
+                ui_bubble_set(NULL, 0);
+            } else if (esp_wifi_ap_get_sta_list(&l) == ESP_OK && l.num == 0) {
+                wifi_scan();
+                if (known_in_range()) { ESP_LOGI(TAG, "setup: a known network is back, restarting"); esp_restart(); }
+            }
+        }
+    }
+}
+
+static void portal_open(bool keep_sta)
+{
+    if (s_portal) return;
+    s_portal = true;
+    s_portal_keep = keep_sta;
+    if (!keep_sta) esp_wifi_disconnect();   // keep_sta: from the settings or USB, the watch stays online
+    uint8_t mac[6];
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    snprintf(s_ap_name, sizeof(s_ap_name), "LAPINOO-%02X%02X", mac[4], mac[5]);
+    wifi_config_t ap = {0};
+    strlcpy((char *)ap.ap.ssid, s_ap_name, sizeof(ap.ap.ssid));
+    ap.ap.ssid_len = strlen(s_ap_name);
+    ap.ap.channel = 6;
+    ap.ap.authmode = WIFI_AUTH_OPEN;
+    ap.ap.max_connection = 4;
+    esp_wifi_set_mode(WIFI_MODE_APSTA);
+    esp_wifi_set_config(WIFI_IF_AP, &ap);
+    if (!s_httpd) {
+        httpd_config_t c = HTTPD_DEFAULT_CONFIG();
+        c.uri_match_fn = httpd_uri_match_wildcard;
+        c.stack_size = 6144;
+        c.lru_purge_enable = true;
+        if (httpd_start(&s_httpd, &c) == ESP_OK) {
+            httpd_uri_t u1 = {.uri = "/", .method = HTTP_GET, .handler = page_root};
+            httpd_uri_t u2 = {.uri = "/save", .method = HTTP_POST, .handler = page_save};
+            httpd_uri_t u3 = {.uri = "/*", .method = HTTP_GET, .handler = page_redirect};
+            httpd_register_uri_handler(s_httpd, &u1);
+            httpd_register_uri_handler(s_httpd, &u2);
+            httpd_register_uri_handler(s_httpd, &u3);
+        }
+        xTaskCreatePinnedToCore(dns_task, "dns", 3072, NULL, 3, NULL, 0);
+    }
+    static char l2[48];
+    snprintf(l2, sizeof(l2), "Join Wifi |%s", s_ap_name);
+    static const char *lines[3];
+    lines[0] = "To connect to your Wifi :"; lines[1] = l2; lines[2] = "Open |http://192.168.4.1";
+    ui_bubble_set(lines, 3);
+    ESP_LOGI(TAG, "setup: network %s open, page at http://192.168.4.1", s_ap_name);
+}
+
+static void portal_start(void) { portal_open(false); }
+bool net_portal_active(void) { return s_portal; }
+
+// ---------------------------------------------------------------- for the settings screens
+bool net_wifi_status(char *ssid, size_t n, int *rssi)
+{
+    wifi_ap_record_t ap = {0};
+    if (s_wifi_off || esp_wifi_sta_get_ap_info(&ap) != ESP_OK) { ssid[0] = 0; *rssi = 0; return false; }
+    strlcpy(ssid, (char *)ap.ssid, n);
+    *rssi = ap.rssi;
+    return true;
+}
+
+void net_scan_now(void) { if (!s_wifi_off) wifi_scan(); }
+
+int net_known_list(char names[][33], int *rssi, int max)
+{
+    int k = 0;
+    for (int i = 0; i < s_nnets && k < max; i++) {
+        bool dup = false;
+        for (int j = 0; j < k && !dup; j++) dup = !strcmp(names[j], s_ssid[i]);
+        if (dup) continue;
+        strlcpy(names[k], s_ssid[i], 33);
+        rssi[k] = 0;
+        for (int a = 0; a < s_naps; a++) if (!strcmp((char *)s_aps[a].ssid, s_ssid[i])) { rssi[k] = s_aps[a].rssi; break; }
+        k++;
+    }
+    return k;
+}
+
+void net_portal_new(void) { portal_open(!s_wifi_off && s_joined); }
+
+// forget a network: the setup page ones and, if it is one of make_cfg.py's, those too; then join another
+void net_forget(const char *ssid)
+{
+    char name[33];
+    strlcpy(name, ssid, sizeof(name));
+    nvs_handle_t h;
+    if (nvs_open("wifi", NVS_READWRITE, &h) == ESP_OK) {
+        char *ks[MAX_SAVED] = {0}, *kp[MAX_SAVED] = {0};
+        int n = 0;
+        for (int i = 0; i < MAX_SAVED; i++) {
+            char k[4] = {'s', '0' + i, 0}, p[4] = {'p', '0' + i, 0};
+            char *v = cfg_str(h, k);
+            if (!v) break;
+            if (!strcmp(v, name)) { free(v); continue; }
+            ks[n] = v; kp[n] = cfg_str(h, p); n++;
+        }
+        nvs_erase_all(h);
+        for (int i = 0; i < n; i++) {
+            char k[4] = {'s', '0' + i, 0}, p[4] = {'p', '0' + i, 0};
+            nvs_set_str(h, k, ks[i]); nvs_set_str(h, p, kp[i] ? kp[i] : "");
+            free(ks[i]); free(kp[i]);
+        }
+        nvs_commit(h); nvs_close(h);
+    }
+    if (nvs_open("cfg", NVS_READWRITE, &h) == ESP_OK) {
+        static const char *const keys[2][2] = {{"wifi_ssid", "wifi_pass"}, {"wifi_ssid2", "wifi_pass2"}};
+        for (int i = 0; i < 2; i++) {
+            char *v = cfg_str(h, keys[i][0]);
+            if (v && !strcmp(v, name)) { nvs_erase_key(h, keys[i][0]); nvs_erase_key(h, keys[i][1]); }
+            free(v);
+        }
+        nvs_commit(h); nvs_close(h);
+    }
+    int k = 0;
+    for (int i = 0; i < s_nnets; i++) if (strcmp(s_ssid[i], name)) { s_ssid[k] = s_ssid[i]; s_pass[k] = s_pass[i]; k++; }
+    s_nnets = k;
+    ESP_LOGI(TAG, "wifi: %s forgotten, %d known network(s) left", name, s_nnets);
+    s_wifi_off = true;   // the disconnect below is on purpose
+    esp_wifi_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(300));
+    s_wifi_off = false;
+    wifi_begin();
+}
+
+// ---------------------------------------------------------------- tap to talk
+// Nothing is connected at rest (ElevenLabs bills open conversations by the minute).
+// Top button (BOOT, GPIO0): press to open a conversation, press again to close it.
+// It also closes by itself SESSION_IDLE_S after the last speech on either side: counted from the end of
+// the agent's playback (its audio arrives faster than real time) and from the user's last words.
+#define BTN_GPIO 0
+#define SESSION_IDLE_S 30
+
+static void session_open(void)
+{
+    if (s_session) return;
+    s_session = true;
+    s_last_activity = esp_timer_get_time();
+    s_st_gap_max = s_st_gaps = s_st_up_max = 0;
+    s_st_ur0 = audio_underruns();
+    audio_cue(true);
+    ESP_LOGI(TAG, "session: open");
+    esp_websocket_client_start(s_ws);
+}
+
+static void session_close(const char *why)
+{
+    if (!s_session) return;
+    s_session = false;
+    s_ws_up = false;
+    ESP_LOGI(TAG, "session: close (%s)", why);
+    esp_websocket_client_stop(s_ws);
+    audio_play_flush();
+    g_link_state = LINK_OFFLINE;
+    audio_cue(false);
+    s_last_activity = esp_timer_get_time();   // the 3 min before sleeping start now
+    g_game = false;                           // back to the office scene
+    g_story = false;
+    g_story_close = false;
+    g_activity = ACTIVITY_NONE;
+}
+
+// ---------------------------------------------------------------- sleep: Wi-Fi off, back on when woken
+void net_sleep(void)
+{
+    session_close("sleep");
+    s_wifi_off = true;
+    if (s_portal) { s_portal = false; ui_bubble_set(NULL, 0); esp_wifi_set_mode(WIFI_MODE_STA); }
+    esp_wifi_disconnect();
+    esp_wifi_stop();
+    ESP_LOGI(TAG, "wifi off (asleep)");
+}
+
+void net_wake(void)
+{
+    s_last_activity = esp_timer_get_time();
+    if (s_wifi_off) {
+        s_wifi_off = false;
+        esp_wifi_start();
+        wifi_begin();   // fresh join: the strongest known network in range, or the setup network
+        ESP_LOGI(TAG, "wifi on (awake)");
+    }
+    // back to idle: no greeting, a conversation starts with the top button as usual
+}
+
+bool net_session_active(void) { return s_session; }
+int64_t net_last_activity(void) { return s_last_activity; }
+void net_ring(void)
+{
+    // conversation already up: announce now; otherwise open one (the text goes out on "ready")
+    if (s_session && s_ws_up && esp_websocket_client_is_connected(s_ws)) send_ring_text();
+    else s_open_req = true;
+}
+
+// ---------------------------------------------------------------- roaming between conversations
+// The join picks the strongest access point, but the watch stays on it afterwards. Between conversations,
+// when it was moved and put down again, or every 5 min when the signal is weak, scan for its network and
+// switch if another access point is at least 6 dB stronger.
+static void roam_check(const char *why)
+{
+    if (s_portal) return;
+    wifi_ap_record_t cur = {0};
+    if (esp_wifi_sta_get_ap_info(&cur) != ESP_OK) return;
+    wifi_scan_config_t sc = {.ssid = cur.ssid, .show_hidden = false};
+    if (esp_wifi_scan_start(&sc, true) != ESP_OK) return;
+    uint16_t n = 8;
+    wifi_ap_record_t ap[8];
+    if (esp_wifi_scan_get_ap_records(&n, ap) != ESP_OK) return;
+    int best = -1;
+    for (int i = 0; i < n; i++)
+        if (memcmp(ap[i].bssid, cur.bssid, 6) && (best < 0 || ap[i].rssi > ap[best].rssi)) best = i;
+    ESP_LOGI(TAG, "roam check (%s): current %d dBm ch %d, best other %d dBm ch %d", why, cur.rssi, cur.primary,
+             best < 0 ? 0 : ap[best].rssi, best < 0 ? 0 : ap[best].primary);
+    // below -75 dBm the audio stutters: 4 dB is then worth the switch
+    if (best < 0 || ap[best].rssi < cur.rssi + (cur.rssi < -75 ? 4 : 6)) return;
+    wifi_config_t cfg;
+    esp_wifi_get_config(WIFI_IF_STA, &cfg);
+    memcpy(cfg.sta.bssid, ap[best].bssid, 6);
+    cfg.sta.bssid_set = 1;
+    cfg.sta.channel = ap[best].primary;
+    esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    ESP_LOGI(TAG, "roaming to the stronger access point");
+    s_roams++;
+    esp_wifi_disconnect();   // the disconnect handler reconnects with this config
+    vTaskDelay(pdMS_TO_TICKS(8000));
+    cfg.sta.bssid_set = 0;   // later joins pick by signal again
+    cfg.sta.channel = 0;
+    esp_wifi_set_config(WIFI_IF_STA, &cfg);
+}
+
+static void session_task(void *arg)
+{
+    gpio_config_t io = {.pin_bit_mask = 1ULL << BTN_GPIO, .mode = GPIO_MODE_INPUT, .pull_up_en = GPIO_PULLUP_ENABLE};
+    gpio_config(&io);
+    int prev = 1;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(30));
+        int lvl = gpio_get_level(BTN_GPIO);
+        if (prev == 1 && lvl == 0 && g_ringing) {   // pressed while an alarm rings: stop it
+            g_ring_ack = true;
+            vTaskDelay(pdMS_TO_TICKS(300));
+        } else if (prev == 1 && lvl == 0) {   // pressed
+            if (g_sleep) g_wake_req = true;
+            else if (s_session) session_close("button"); else session_open();
+            vTaskDelay(pdMS_TO_TICKS(300));   // debounce
+        }
+        prev = lvl;
+        if (motion_shaken() && g_sleep) g_wake_req = true;   // shake to wake
+        if (g_sleep) continue;   // Wi-Fi is off: no roaming, no stats, no conversation
+        if (audio_play_buffered_ms() > 0) s_last_activity = esp_timer_get_time();   // silence counts from the end of playback
+        {   // roaming, only between conversations
+            static int64_t last_roam;
+            int64_t now = esp_timer_get_time();
+            bool moved = motion_moved_and_settled();
+            if (moved) s_moves++;
+            if (!s_session && !g_ringing && (moved || now - last_roam > 300000000)) {
+                wifi_ap_record_t ap;
+                if (moved || (esp_wifi_sta_get_ap_info(&ap) == ESP_OK && ap.rssi < -75)) roam_check(moved ? "moved" : "weak signal");
+                last_roam = now;
+            }
+        }
+        {
+            static int64_t last_st;
+            int64_t now = esp_timer_get_time();
+            if (s_session && s_ws_up && esp_websocket_client_is_connected(s_ws) && now - last_st > 10000000) {
+                last_st = now;
+                wifi_ap_record_t ap = {0};
+                esp_wifi_sta_get_ap_info(&ap);
+                char js[220];
+                int n = snprintf(js, sizeof(js), "{\"type\":\"stats\",\"rssi\":%d,\"ch\":%d,\"underruns\":%u,\"gaps300\":%d,"
+                                 "\"gap_max\":%d,\"up_max\":%d,\"batt_mv\":%d,\"batt_pct\":%d,\"batt_ma\":%d,\"moves\":%d,\"roams\":%d}", ap.rssi, ap.primary,
+                                 audio_underruns() - s_st_ur0, s_st_gaps, s_st_gap_max, s_st_up_max, batt_mv(), batt_pct(), batt_ma(), s_moves, s_roams);
+                esp_websocket_client_send_text(s_ws, js, n, pdMS_TO_TICKS(200));
+            }
+        }
+        if (s_open_req) { s_open_req = false; if (!s_session) session_open(); }
+        if (s_end_req) {   // let the goodbye finish playing first
+            if (audio_play_buffered_ms() == 0) { s_end_req = false; session_close("agent hung up"); }
+            continue;
+        }
+        if (g_sleep_req && s_session && audio_play_buffered_ms() == 0 && g_link_state != LINK_THINKING &&
+            esp_timer_get_time() - s_last_activity > 1500000) {
+            session_close("sleep requested");
+            continue;
+        }
+        if (s_session && audio_play_buffered_ms() == 0 && g_link_state != LINK_THINKING &&
+            esp_timer_get_time() - s_last_activity > SESSION_IDLE_S * 1000000LL)
+            session_close("silence");
+    }
+}
+
+static void wifireset_task(void *arg)
+{
+    nvs_handle_t h;
+    if (nvs_open("wifi", NVS_READWRITE, &h) == ESP_OK) { nvs_erase_all(h); nvs_commit(h); nvs_close(h); }
+    ESP_LOGI(TAG, "usb: saved networks forgotten (restart to apply)");
+    vTaskDelete(NULL);
+}
+
+// ---------------------------------------------------------------- test commands over the USB cable
+// For bench tests from the Mac (no effect without a host sending them), one per line:
+//   b          same as a press on the top button (open / close a conversation)
+//   t <text>   send <text> to the agent as if the user had said it (opens a conversation if needed)
+//   portal     open the setup network LAPINOO-XXXX now, staying on the home network (its page then also
+//              answers on the watch's home address)
+//   wifireset  forget the networks added from the setup page
+//   u <size> <name>   receive <size> raw bytes and write them to the card as /sdcard/lapinoo/<name>
+//                     (tools/sd_upload.py: new animation packs without taking the card out)
+static void console_task(void *arg)
+{
+    char line[400];
+    int n = 0;
+    for (;;) {
+        uint8_t c;
+        if (usb_serial_jtag_read_bytes(&c, 1, portMAX_DELAY) != 1) continue;
+        if (c != '\n' && c != '\r') { if (n < (int)sizeof(line) - 1) line[n++] = c; continue; }
+        line[n] = 0;
+        long usz; char uname[32];
+        if (n > 4 && line[0] == 'u' && sscanf(line + 2, "%ld %31s", &usz, uname) == 2 && usz > 0 &&
+            !strchr(!strncmp(uname, "snd/", 4) ? uname + 4 : !strncmp(uname, "photos/", 7) ? uname + 7 : uname, '/') &&
+            !strstr(uname, "..")) {   // sounds go in snd/, the painting's photos in photos/
+            char path[64];
+            snprintf(path, sizeof(path), "/sdcard/lapinoo/upload.tmp");   // 8.3 name: long names may be off
+            mkdir("/sdcard/lapinoo", 0777);
+            mkdir("/sdcard/lapinoo/snd", 0777);
+            mkdir("/sdcard/lapinoo/photos", 0777);
+            FILE *f = fopen(path, "wb");
+            uint8_t *buf = heap_caps_malloc(32768, MALLOC_CAP_SPIRAM);
+            long got = 0; int fill = 0;
+            ESP_LOGI(TAG, "usb: upload %s, %ld bytes %s", uname, usz, f && buf ? "ready" : "FAILED (no card?)");
+            int64_t t0 = esp_timer_get_time();
+            // 1 KB blocks, each acknowledged with 0x06 once read: the driver has no flow control
+            while (f && buf && got < usz) {
+                int blk = usz - got < 1024 ? usz - got : 1024, have = 0;
+                while (have < blk) {
+                    int r = usb_serial_jtag_read_bytes(buf + fill + have, blk - have, pdMS_TO_TICKS(5000));
+                    if (r <= 0) break;
+                    have += r;
+                }
+                if (have < blk) break;
+                got += blk; fill += blk;
+                if (fill > 32768 - 1024 || got == usz) { fwrite(buf, 1, fill, f); fill = 0; }
+                usb_serial_jtag_write_bytes("\x06", 1, pdMS_TO_TICKS(100));
+            }
+            if (f) fclose(f);
+            free(buf);
+            char final[64];
+            snprintf(final, sizeof(final), "/sdcard/lapinoo/%s", uname);
+            if (got == usz && f) { remove(final); rename(path, final); }
+            ESP_LOGI(TAG, "usb: upload %s: %ld bytes in %lld ms -> %s", uname, got, (esp_timer_get_time() - t0) / 1000,
+                     got == usz && f ? "done (restart to use it)" : "INCOMPLETE");
+            n = 0;
+            continue;
+        }
+        if (n == 6 && !strncmp(line, "portal", 6)) {   // test: open the setup network, staying on the home one
+            portal_open(true);
+        } else if (n > 4 && !strncmp(line, "tap ", 4)) {   // test: a tap at x y
+            line[n] = 0;
+            int x, y;
+            if (sscanf(line + 4, "%d %d", &x, &y) == 2) ui_fake_tap(x, y);
+        } else if (n == 9 && !strncmp(line, "wifireset", 9)) {   // forget the networks added from the setup page
+            xTaskCreatePinnedToCore(wifireset_task, "wifireset", 3072, NULL, 3, NULL, 0);   // flash write: not from a PSRAM stack
+        } else if (n == 1 && line[0] == 'b') {
+            ESP_LOGI(TAG, "usb: button");
+            if (g_sleep) g_wake_req = true;
+            else if (s_session) session_close("usb"); else session_open();
+        } else if (n > 2 && line[0] == 't' && line[1] == ' ') {
+            ESP_LOGI(TAG, "usb: text \"%s\"", line + 2);
+            if (!s_session) session_open();
+            for (int i = 0; i < 100 && !(s_ws_up && esp_websocket_client_is_connected(s_ws)); i++) vTaskDelay(pdMS_TO_TICKS(100));
+            cJSON *o = cJSON_CreateObject();
+            cJSON_AddStringToObject(o, "type", "text");
+            cJSON_AddStringToObject(o, "text", line + 2);
+            char *js = cJSON_PrintUnformatted(o);
+            int r = -1;
+            for (int k = 0; k < 5 && r < 0; k++) r = esp_websocket_client_send_text(s_ws, js, strlen(js), pdMS_TO_TICKS(3000));
+            ESP_LOGI(TAG, "usb: text %s", r < 0 ? "NOT sent" : "sent");
+            s_last_activity = esp_timer_get_time();
+            free(js); cJSON_Delete(o);
+        }
+        n = 0;
+    }
+}
+
+void net_start(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("cfg", NVS_READONLY, &h) != ESP_OK) { ESP_LOGE(TAG, "no 'cfg' in NVS: run tools/make_cfg.py and flash it"); return; }
+    char *ssid = cfg_str(h, "wifi_ssid"), *pass = cfg_str(h, "wifi_pass"), *url = cfg_str(h, "relay_url");
+    char *ssid2 = cfg_str(h, "wifi_ssid2"), *pass2 = cfg_str(h, "wifi_pass2");
+    char *cf_id = cfg_str(h, "cf_id"), *cf_secret = cfg_str(h, "cf_secret"), *token = cfg_str(h, "dev_token");
+    nvs_close(h);
+    if (!url || !token) { ESP_LOGE(TAG, "cfg incomplete (relay_url and dev_token required)"); return; }
+    ESP_LOGI(TAG, "relay %s, CF Access %s", url, (cf_id && cf_secret) ? "on" : "off");
+
+    esp_netif_init();
+    esp_event_loop_create_default();
+    esp_netif_create_default_wifi_sta();
+    esp_netif_create_default_wifi_ap();   // setup network, only started when no known network is in range
+    wifi_init_config_t wc = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&wc));
+    esp_wifi_set_storage(WIFI_STORAGE_RAM);
+    esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL);
+    esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL);
+    esp_wifi_set_mode(WIFI_MODE_STA);
+    nets_load();   // added from the setup page, newest first
+    if (ssid && s_nnets < MAX_NETS) { s_ssid[s_nnets] = ssid; s_pass[s_nnets++] = pass; }
+    if (ssid2 && s_nnets < MAX_NETS) { s_ssid[s_nnets] = ssid2; s_pass[s_nnets++] = pass2; }
+    ESP_LOGI(TAG, "wifi: %d known network(s)", s_nnets);
+    esp_wifi_set_ps(WIFI_PS_NONE);   // low latency audio
+    ESP_ERROR_CHECK(esp_wifi_start());
+    wifi_begin();
+
+    size_t hl = 64 + strlen(token) + (cf_id ? strlen(cf_id) : 0) + (cf_secret ? strlen(cf_secret) : 0);
+    s_headers = malloc(hl + 64);
+    int n = snprintf(s_headers, hl + 64, "X-Device-Token: %s\r\n", token);
+    if (cf_id && cf_secret) snprintf(s_headers + n, hl + 64 - n, "CF-Access-Client-Id: %s\r\nCF-Access-Client-Secret: %s\r\n", cf_id, cf_secret);
+
+    esp_websocket_client_config_t wcfg = {
+        .uri = url,
+        .headers = s_headers,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .buffer_size = 4096,
+        .reconnect_timeout_ms = 3000,
+        .network_timeout_ms = 20000,
+        .ping_interval_sec = 15,
+        .task_stack = 6144,
+        .task_prio = 10,
+    };
+    s_ws = esp_websocket_client_init(&wcfg);
+    esp_websocket_register_events(s_ws, WEBSOCKET_EVENT_ANY, ws_event, NULL);
+
+    s_up = xQueueCreateWithCaps(25, FRAME_BYTES, MALLOC_CAP_SPIRAM);   // internal RAM is scarce
+    xTaskCreatePinnedToCore(uplink_task, "uplink", 4096, NULL, 6, NULL, 0);
+    xTaskCreatePinnedToCoreWithCaps(session_task, "session", 6144, NULL, 5, NULL, 0, MALLOC_CAP_SPIRAM);   // stacks in PSRAM: internal RAM is for Wi-Fi and TLS
+    tools_init();
+    usb_serial_jtag_driver_config_t uj = {.rx_buffer_size = 1024, .tx_buffer_size = 256};
+    if (usb_serial_jtag_driver_install(&uj) == ESP_OK)
+        xTaskCreatePinnedToCoreWithCaps(console_task, "usbcmd", 4096, NULL, 3, NULL, 0, MALLOC_CAP_SPIRAM);
+    ESP_LOGI(TAG, "ready: press the top button to talk");
+    audio_set_frame_cb(on_mic_frame);
+}

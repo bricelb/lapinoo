@@ -1,0 +1,19 @@
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include "cJSON.h"
+extern volatile bool g_sleep_req;
+#include <stdint.h>
+enum { ACTIVITY_NONE, ACTIVITY_ACT, ACTIVITY_READ };
+extern volatile int g_activity;          // what the agent is doing with a tool: shown as typing / pointing
+extern volatile int64_t g_activity_t;    // esp_timer time it started
+extern volatile bool g_game, g_bravo, g_story, g_rate, g_story_close;
+extern volatile int64_t g_settings_t;
+extern volatile int64_t g_zoe_t;
+extern char g_show[12];               // agent's spectacle tool: a little show from the card, once the answer is spoken       // relay's zoetrope tool ran: the painter scene  // last watch setting / watch info tool: shows the levers-and-knobs scene    // game scene (rattle) / play the "bravo" loop once     // agent asked to sleep (go_to_sleep)
+extern char g_ring_text[160];
+extern volatile bool g_ring_pending;
+void tools_init(void);
+int tools_alarm_count(void);         // timers and alarms still to ring               // after the network stack is up
+bool tools_run(const char *name, cJSON *params, char *result, size_t n);
+extern volatile bool g_ringing, g_ring_ack;   // an alarm is ringing locally / the user stopped it (tap or button)

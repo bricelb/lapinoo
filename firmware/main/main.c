@@ -1,0 +1,1040 @@
+// Lapinoo on the Waveshare ESP32-S3-Touch-LCD-1.85B (ST77916 QSPI LCD, 360x360, LEDC backlight).
+// Plays the TDV1 tile-delta pack (asset/encode_td.py) from the "avatar" flash
+// partition at 25 fps and logs timings. Each loop plays twice: first pass pushes
+// the whole 466x466 frame, second pass pushes only the bounding rectangle of
+// the changed tiles.
+
+#include <string.h>
+#include "esp_random.h"
+#include <inttypes.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "freertos/queue.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_heap_caps.h"
+#include "esp_partition.h"
+#include "driver/spi_master.h"
+#include "esp_lcd_panel_io.h"
+#include "esp_lcd_panel_ops.h"
+#include "esp_lcd_st77916.h"
+#include "st77916_init.h"
+#include "driver/ledc.h"
+#include "driver/gpio.h"
+#include "driver/i2c_master.h"
+#include "codec_init.h"
+#include "sdcard.h"
+#include "esp_jpeg_dec.h"
+#include "audio.h"
+#include "net.h"
+#include "ui.h"
+#include "tools.h"
+#include <time.h>
+#include <sys/stat.h>
+#include "esp_sleep.h"
+#include "esp_task_wdt.h"
+#include "freertos/idf_additions.h"
+#include "nvs_flash.h"
+#include "motion.h"
+
+// Battery: BQ27220 fuel gauge at 0x55 on the shared I2C bus (opened by the codec init).
+static i2c_master_dev_handle_t s_gauge;
+static void batt_init(void)
+{
+    i2c_master_bus_handle_t bus = get_i2c_bus_handle(0);
+    if (!bus) return;
+    i2c_device_config_t dc = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = 0x55, .scl_speed_hz = 400000};
+    if (i2c_master_bus_add_device(bus, &dc, &s_gauge) != ESP_OK) s_gauge = NULL;
+}
+static int gauge_u16(uint8_t reg)
+{
+    uint8_t v[2];
+    if (!s_gauge || i2c_master_transmit_receive(s_gauge, &reg, 1, v, 2, 50) != ESP_OK) return -1;
+    return v[0] | v[1] << 8;
+}
+int batt_mv(void) { return gauge_u16(0x08); }        // Voltage()
+int batt_pct(void) { return gauge_u16(0x2C); }       // StateOfCharge()
+int batt_ma(void) { int v = gauge_u16(0x0C); return v < 0 ? 0 : (int16_t)v; }   // Current(), < 0 = discharging
+// On USB-C power (charging, or full and drawing nothing from the battery): BatteryStatus() DSG bit clear.
+// Checked every 2 s at most.
+static bool on_usb(void)
+{
+    static int64_t t;
+    static bool usb;
+    int64_t now = esp_timer_get_time();
+    if (t && now - t < 2000000) return usb;
+    t = now;
+    int st = gauge_u16(0x0A);
+    bool u = st >= 0 ? !(st & 1) : batt_ma() >= 0;
+    if (u != usb || now < 3000000) ESP_LOGI("bench", "power: %s", u ? "USB-C (no auto-sleep)" : "battery (sleep after 3 min)");
+    usb = u;
+    return usb;
+}
+
+static const char *TAG = "bench";
+
+#define LCD_W 360
+#define LCD_H 360
+#define FB_W 368                 // framebuffer stride (23 tiles)
+#define T 16
+#define TX 23
+#define LCD_HOST SPI2_HOST
+#define LCD_PCLK_HZ (80 * 1000 * 1000)
+#define BOUNCE_N 3
+#define BOUNCE_BYTES (LCD_W * 8 * 2)    // 8 rows x 3 = 17 KB internal RAM: TLS to the relay fails below ~30 KB free
+#define PIN_BL 5
+#define FRAME_US 40000
+#define AUTO_SLEEP_US (180 * 1000000LL)   // 3 min without a touch, a press, a movement or a conversation
+
+// ---------------------------------------------------------------- TDV1
+typedef struct __attribute__((packed)) {
+    char magic[4];
+    uint16_t w, h, tile, tiles_x, nloops, reserved;
+} tdv_hdr_t;
+typedef struct __attribute__((packed)) {
+    char name[16];
+    uint16_t nframes, flags;
+    uint32_t offset, size, reserved;
+} tdv_loop_t;
+typedef struct __attribute__((packed)) {
+    uint16_t ntiles, reserved;
+    uint32_t jpeg_len;
+} tdv_frame_t;
+
+// current pack: the flash one (memory-mapped), or the game scene read frame by frame from the SD card
+static const uint8_t *s_pack;      // NULL when the current pack is a file
+static const tdv_hdr_t *s_hdr;
+static const tdv_loop_t *s_loops;
+static FILE *s_pack_f;
+#define IN_CAP (128 * 1024)        // largest frame read from the card
+static uint8_t *s_in[2];           // per decode slot: the frame read from the card
+typedef struct { const uint8_t *map; const tdv_hdr_t *hdr; const tdv_loop_t *loops; FILE *f; } pack_t;
+static pack_t s_flash_pack, s_game_pack, s_set_pack, s_extra_pack, s_zoe_pack, s_story_pack;
+static void use_pack(const pack_t *p) { s_pack = p->map; s_hdr = p->hdr; s_loops = p->loops; s_pack_f = p->f; }
+
+// ---------------------------------------------------------------- panel
+static esp_lcd_panel_io_handle_t s_io;
+static esp_lcd_panel_handle_t s_panel;
+static uint16_t *s_fb;                     // FB_W x FB_W RGB565 (big endian), PSRAM
+static uint16_t *s_bounce[BOUNCE_N];
+static int s_bounce_next;
+static SemaphoreHandle_t s_bounce_free;
+
+static bool IRAM_ATTR on_trans_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *e, void *ctx)
+{
+    BaseType_t woken = pdFALSE;
+    xSemaphoreGiveFromISR(s_bounce_free, &woken);
+    return woken == pdTRUE;
+}
+
+static uint8_t s_bright = 0xFF;   // user brightness (agent tool), kept in NVS
+static void backlight(uint8_t v)   // 0..255
+{
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, v * 1023 / 255);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1);
+}
+
+static void lcd_init(void)
+{
+    // Pins, reset pulse, ID read and init tables from the Waveshare 1.85B BSP (examples/factory).
+    gpio_set_level(PIN_BL, 0);
+    gpio_set_direction(PIN_BL, GPIO_MODE_OUTPUT);
+    ledc_timer_config_t tm = {.speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = LEDC_TIMER_10_BIT,
+                              .timer_num = LEDC_TIMER_1, .freq_hz = 20000, .clk_cfg = LEDC_AUTO_CLK};
+    ESP_ERROR_CHECK(ledc_timer_config(&tm));
+    ledc_channel_config_t ch = {.gpio_num = PIN_BL, .speed_mode = LEDC_LOW_SPEED_MODE, .channel = LEDC_CHANNEL_1,
+                                .timer_sel = LEDC_TIMER_1, .duty = 0};
+    ESP_ERROR_CHECK(ledc_channel_config(&ch));
+    gpio_config_t rst = {.pin_bit_mask = 1ULL << 3, .mode = GPIO_MODE_OUTPUT};
+    gpio_config(&rst);
+    gpio_set_level(3, 0); vTaskDelay(pdMS_TO_TICKS(10));
+    gpio_set_level(3, 1); vTaskDelay(pdMS_TO_TICKS(10));
+
+    spi_bus_config_t bus = {
+        .sclk_io_num = 40, .data0_io_num = 46, .data1_io_num = 45,
+        .data2_io_num = 42, .data3_io_num = 41,
+        .data4_io_num = -1, .data5_io_num = -1, .data6_io_num = -1, .data7_io_num = -1,
+        .max_transfer_sz = BOUNCE_BYTES + 64,
+        .flags = SPICOMMON_BUSFLAG_QUAD,
+    };
+    ESP_ERROR_CHECK(spi_bus_initialize(LCD_HOST, &bus, SPI_DMA_CH_AUTO));
+    esp_lcd_panel_io_spi_config_t io_cfg = {
+        .cs_gpio_num = 21, .dc_gpio_num = -1, .spi_mode = 0,
+        .pclk_hz = 3 * 1000 * 1000, .trans_queue_depth = BOUNCE_N,
+        .lcd_cmd_bits = 32, .lcd_param_bits = 8,
+        .flags.quad_mode = true,
+    };
+    // panel revision: read the ID at a low clock, then reopen the IO at full speed
+    ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(LCD_HOST, &io_cfg, &s_io));
+    uint8_t id[4] = {0};
+    esp_err_t idr = esp_lcd_panel_io_rx_param(s_io, (0x0B << 24) | (0x04 << 8), id, sizeof(id));
+    esp_lcd_panel_io_del(s_io);
+    io_cfg.pclk_hz = LCD_PCLK_HZ;
+    io_cfg.on_color_trans_done = on_trans_done;
+    ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(LCD_HOST, &io_cfg, &s_io));
+    st77916_vendor_config_t vendor = {.flags.use_qspi_interface = 1};
+    if (idr == ESP_OK && id[0] == 0 && id[1] == 0x7f && id[2] == 0x7f && id[3] == 0x7f) {
+        vendor.init_cmds = vendor_specific_init_version_1;
+        vendor.init_cmds_size = sizeof(vendor_specific_init_version_1) / sizeof(vendor_specific_init_version_1[0]);
+    } else if (idr == ESP_OK && id[0] == 0 && id[1] == 2 && id[2] == 0x7f && id[3] == 0x7f) {
+        vendor.init_cmds = vendor_specific_init_version_2;
+        vendor.init_cmds_size = sizeof(vendor_specific_init_version_2) / sizeof(vendor_specific_init_version_2[0]);
+    }
+    ESP_LOGI(TAG, "ST77916 id %02x %02x %02x %02x (%s) -> init table %s", id[0], id[1], id[2], id[3], esp_err_to_name(idr),
+             vendor.init_cmds == vendor_specific_init_version_1 ? "v1" : vendor.init_cmds ? "v2" : "driver default");
+    esp_lcd_panel_dev_config_t pcfg = {
+        .reset_gpio_num = 3, .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
+        .bits_per_pixel = 16, .vendor_config = &vendor,
+    };
+    ESP_ERROR_CHECK(esp_lcd_new_panel_st77916(s_io, &pcfg, &s_panel));
+    ESP_ERROR_CHECK(esp_lcd_panel_reset(s_panel));
+    ESP_ERROR_CHECK(esp_lcd_panel_init(s_panel));
+    esp_lcd_panel_disp_on_off(s_panel, true);
+
+    s_bounce_free = xSemaphoreCreateCounting(BOUNCE_N, BOUNCE_N);
+    for (int i = 0; i < BOUNCE_N; i++) {
+        s_bounce[i] = heap_caps_aligned_alloc(64, BOUNCE_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        assert(s_bounce[i]);
+    }
+}
+
+static void lcd_wait_idle(void)
+{
+    for (int i = 0; i < BOUNCE_N; i++) xSemaphoreTake(s_bounce_free, portMAX_DELAY);
+    for (int i = 0; i < BOUNCE_N; i++) xSemaphoreGive(s_bounce_free);
+}
+
+static void lcd_brightness(uint8_t v) { backlight(v); }
+// brightness tool: 10..100 %, applied now and kept across restarts
+void screen_set_brightness(int pct)
+{
+    if (pct < 10) pct = 10;
+    if (pct > 100) pct = 100;
+    s_bright = pct * 255 / 100;
+    backlight(s_bright);
+    nvs_handle_t h;
+    if (nvs_open("ui", NVS_READWRITE, &h) == ESP_OK) { nvs_set_u8(h, "bright", s_bright); nvs_commit(h); nvs_close(h); }
+}
+int screen_brightness(void) { return (s_bright * 100 + 127) / 255; }
+
+// Push framebuffer rect [x0,x1) x [y0,y1) (even-aligned) through internal DMA bounce buffers, wait until sent.
+static void lcd_push(int x0, int y0, int x1, int y1)
+{
+    int w = x1 - x0;
+    int rows_per = (BOUNCE_BYTES / (w * 2)) & ~1;      // even chunk height
+    for (int y = y0; y < y1; y += rows_per) {
+        int ye = y + rows_per < y1 ? y + rows_per : y1;
+        xSemaphoreTake(s_bounce_free, portMAX_DELAY);
+        uint16_t *b = s_bounce[s_bounce_next];
+        s_bounce_next = (s_bounce_next + 1) % BOUNCE_N;
+        for (int r = y; r < ye; r++) memcpy(b + (r - y) * w, s_fb + r * FB_W + x0, w * 2);
+        ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(s_panel, x0, y, x1, ye, b));
+    }
+    lcd_wait_idle();
+}
+
+// ---------------------------------------------------------------- decoding
+typedef struct {
+    const tdv_frame_t *fr;
+    const uint16_t *idx;
+    uint16_t *strip;
+    size_t cap;
+    int64_t us;
+    bool ok;
+} slot_t;
+
+static slot_t s_slot[2];
+static jpeg_dec_handle_t s_jpeg;
+
+static void decode(const tdv_frame_t *fr, slot_t *s)
+{
+    int64_t t0 = esp_timer_get_time();
+    s->fr = fr;
+    s->idx = (const uint16_t *)(fr + 1);
+    s->ok = true;
+    if (fr->ntiles) {
+        size_t hdr = (sizeof(tdv_frame_t) + 2 * fr->ntiles + 3) & ~3u;
+        jpeg_dec_io_t io = {.inbuf = (uint8_t *)fr + hdr, .inbuf_len = fr->jpeg_len};
+        jpeg_dec_header_info_t info;
+        if (jpeg_dec_parse_header(s_jpeg, &io, &info) != JPEG_ERR_OK ||
+            (size_t)info.width * info.height * 2 > s->cap) {
+            s->ok = false;
+        } else {
+            io.outbuf = (uint8_t *)s->strip;
+            s->ok = jpeg_dec_process(s_jpeg, &io) == JPEG_ERR_OK;
+        }
+        if (!s->ok) ESP_LOGE(TAG, "decode failed (%d tiles)", fr->ntiles);
+    }
+    s->us = esp_timer_get_time() - t0;
+}
+
+static const tdv_frame_t *next_frame(const tdv_frame_t *fr)
+{
+    size_t hdr = (sizeof(tdv_frame_t) + 2 * fr->ntiles + 3) & ~3u;
+    size_t len = hdr + ((fr->jpeg_len + 3) & ~3u);
+    return (const tdv_frame_t *)((const uint8_t *)fr + len);
+}
+
+// frames from the card: read one into the decode slot's buffer (sequentially, or from a loop's start)
+static const tdv_frame_t *read_frame(int slot, long seek_to)
+{
+    if (seek_to >= 0) fseek(s_pack_f, seek_to, SEEK_SET);
+    tdv_frame_t h;
+    if (fread(&h, sizeof(h), 1, s_pack_f) != 1) return NULL;
+    size_t hdr = (sizeof(tdv_frame_t) + 2 * h.ntiles + 3) & ~3u, len = hdr + ((h.jpeg_len + 3) & ~3u);
+    if (len > IN_CAP) { ESP_LOGE(TAG, "frame of %u bytes on the card: too big", (unsigned)len); return NULL; }
+    memcpy(s_in[slot], &h, sizeof(h));
+    if (fread(s_in[slot] + sizeof(h), 1, len - sizeof(h), s_pack_f) != len - sizeof(h)) return NULL;
+    return (const tdv_frame_t *)s_in[slot];
+}
+static const tdv_frame_t *first_frame(const tdv_loop_t *L)
+{
+    return s_pack ? (const tdv_frame_t *)(s_pack + L->offset) : read_frame(0, L->offset);
+}
+static const tdv_frame_t *following_frame(const tdv_frame_t *fr, int slot)
+{
+    return s_pack ? next_frame(fr) : read_frame(slot, -1);
+}
+
+// copy tiles into the framebuffer, return bounding box in tiles
+static void blit(const slot_t *s, int *bx0, int *by0, int *bx1, int *by1)
+{
+    int x0 = TX, y0 = TX, x1 = -1, y1 = -1;
+    for (int k = 0; k < s->fr->ntiles; k++) {
+        int id = s->idx[k], ty = id / TX, tx = id % TX;
+        const uint16_t *src = s->strip + k * T * T;
+        uint16_t *dst = s_fb + ty * T * FB_W + tx * T;
+        for (int y = 0; y < T; y++) memcpy(dst + y * FB_W, src + y * T, T * 2);
+        if (tx < x0) x0 = tx;
+        if (tx > x1) x1 = tx;
+        if (ty < y0) y0 = ty;
+        if (ty > y1) y1 = ty;
+    }
+    *bx0 = x0; *by0 = y0; *bx1 = x1; *by1 = y1;
+}
+
+typedef struct { const tdv_frame_t *fr; int slot; } job_t;
+static QueueHandle_t s_jobs, s_done;
+
+static void decoder_task(void *arg)
+{
+    job_t j;
+    for (;;) {
+        xQueueReceive(s_jobs, &j, portMAX_DELAY);
+        decode(j.fr, &s_slot[j.slot]);
+        xQueueSend(s_done, &j.slot, portMAX_DELAY);
+    }
+}
+
+// ---------------------------------------------------------------- stats
+typedef struct { int64_t sum, max; } acc_t;
+static inline void acc(acc_t *a, int64_t v) { a->sum += v; if (v > a->max) a->max = v; }
+
+// ---------------------------------------------------------------- what to show
+// Which loops play for each state. Flash pack (office): waiting = ears, typing = an action (watch setting,
+// email being prepared, memory...), pointing at the screen = reading (emails, web, agenda). Game pack (rattle,
+// on the SD card): the same states with fewer loops, plus "bravo" when the agent celebrates a right answer.
+enum { CAT_IDLE, CAT_LISTEN, CAT_THINK, CAT_SPEAK, CAT_ACT, CAT_READ, NCAT };
+typedef struct { int loop_of[NCAT][2], nloop_of[NCAT], key, bravo, bravo2, rate; } cats_t;
+static cats_t s_flash_cats, s_game_cats, s_set_cats, s_extra_cats, s_zoe_cats, s_story_cats, *s_cats;
+static int s_key = -1, s_endort = -1, s_dodo = -1, s_reveil = -1;   // flash pack
+
+static int find_loop(const char *name)
+{
+    for (int i = 0; i < s_hdr->nloops; i++) if (!strncmp(s_loops[i].name, name, 16)) return i;
+    return -1;
+}
+
+static void map_cats(cats_t *c, const char *const names[NCAT][2])
+{
+    memset(c, 0, sizeof(*c));
+    c->key = find_loop("neutre");
+    c->bravo = find_loop("bravo");
+    c->bravo2 = find_loop("bravo2");
+    c->rate = find_loop("rate");
+    for (int k = 0; k < NCAT; k++)
+        for (int i = 0; i < 2; i++)
+            if (names[k][i] && (c->loop_of[k][c->nloop_of[k]] = find_loop(names[k][i])) >= 0) c->nloop_of[k]++;
+    for (int k = 0; k < NCAT; k++)   // missing: think falls back on idle, act and read on think
+        if (!c->nloop_of[k]) {
+            int from = (k == CAT_ACT || k == CAT_READ) && c->nloop_of[CAT_THINK] ? CAT_THINK : CAT_IDLE;
+            c->loop_of[k][0] = c->loop_of[from][0]; c->nloop_of[k] = 1;
+        }
+}
+
+// ---- little sounds from the card: /sdcard/lapinoo/snd/<name>.pcm, mono PCM16 16 kHz
+static volatile bool s_sfx_on;     // a card sound is playing: the speaker buffer is not speech
+static volatile bool s_sfx_stop;
+static volatile bool s_sfx_force;  // asked by the agent: plays even during a conversation
+static char s_sfx_name[16];
+static TaskHandle_t s_sfx_task;
+
+static void sfx_task(void *arg)
+{
+    int16_t *buf = heap_caps_malloc(1600 * 2, MALLOC_CAP_SPIRAM);   // 100 ms, kept out of internal RAM
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        char path[48];
+        snprintf(path, sizeof(path), "/sdcard/lapinoo/snd/%.8s.pcm", s_sfx_name);
+        FILE *f = sd_mounted() ? fopen(path, "rb") : NULL;
+        if (!f) { s_sfx_on = false; s_sfx_force = false; continue; }
+        ESP_LOGI(TAG, "sound: %s", s_sfx_name);
+        size_t n;
+        #define SFX_QUIET() (!s_sfx_force && net_session_active())
+        while (!s_sfx_stop && !SFX_QUIET() && !g_sleep && (n = fread(buf, 2, 1600, f)) > 0) {
+            while (audio_play_buffered_ms() > 400 && !s_sfx_stop && !SFX_QUIET()) vTaskDelay(pdMS_TO_TICKS(20));
+            audio_play_write(buf, n * 2);
+        }
+        fclose(f);
+        if (s_sfx_stop || SFX_QUIET() || g_sleep) audio_play_flush();
+        while (audio_play_buffered_ms() > 0 && !SFX_QUIET()) vTaskDelay(pdMS_TO_TICKS(20));
+        s_sfx_on = false;
+        s_sfx_force = false;
+    }
+}
+
+static bool quiet_hours(void)   // 22:00 to 8:00, Brussels time: surprises stay silent
+{
+    time_t t = time(NULL);
+    struct tm lt;
+    localtime_r(&t, &lt);
+    return lt.tm_year > 124 && (lt.tm_hour >= 22 || lt.tm_hour < 8);
+}
+
+// New Year's Eve and Day: party surprises (loops "nouvelan", "trinque") only then
+static bool new_year(void)
+{
+    time_t t = time(NULL);
+    struct tm lt;
+    localtime_r(&t, &lt);
+    return lt.tm_year > 124 && ((lt.tm_mon == 11 && lt.tm_mday == 31) || (lt.tm_mon == 0 && lt.tm_mday == 1));
+}
+static bool seasonal(const char *name) { return !strncmp(name, "nouvelan", 16) || !strncmp(name, "trinque", 16); }
+// loops only played on request: the timer bell, the weather ones (agent's meteo tool) and the touch reactions
+// ("rallume", the lamp coming back on, may also open the day as an entrance)
+static bool on_request(const char *name)
+{
+    static const char *const names[] = {"alarme", "soleil", "nuages", "pluie", "bruine", "orage", "brume",
+                                        "neige", "vent", "froid", "chaud", "giboulee",
+                                        "chatouil", "gigote", "pouffe", "oreille", "bonnet", "livre", "eteint"};   // + touch reactions
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (!strncmp(name, names[i], 16)) return true;
+    return false;
+}
+
+static void sfx_play_ex(const char *name, bool force)
+{
+    if (!s_sfx_task || s_sfx_on || (!force && (net_session_active() || quiet_hours()))) return;
+    s_sfx_force = force;
+    snprintf(s_sfx_name, sizeof(s_sfx_name), "%.8s", name);
+    s_sfx_stop = false;
+    s_sfx_on = true;
+    xTaskNotifyGive(s_sfx_task);
+}
+static void sfx_play(const char *name) { sfx_play_ex(name, false); }
+
+static void sfx_stop(void)
+{
+    if (!s_sfx_on) return;
+    s_sfx_stop = true;
+    for (int i = 0; i < 50 && s_sfx_on; i++) vTaskDelay(pdMS_TO_TICKS(10));
+}
+
+static int wanted_cat(void)
+{
+    if (s_sfx_on && (s_sfx_force || !net_session_active())) return CAT_IDLE;   // a card sound, not speech
+    static int64_t heard;   // last time speech was playing: Wi-Fi gaps must not flip the mouth on and off
+    int64_t now = esp_timer_get_time();
+    if (audio_play_buffered_ms() > 60) heard = now;
+    if (heard && now - heard < 1500000) return CAT_SPEAK;
+    if (g_activity && esp_timer_get_time() - g_activity_t < 8000000 && g_link_state != LINK_LISTENING)
+        return g_activity == ACTIVITY_READ ? CAT_READ : CAT_ACT;
+    switch (g_link_state) {
+    case LINK_LISTENING: return CAT_LISTEN;
+    case LINK_THINKING:  return CAT_THINK;
+    case LINK_SPEAKING:  return CAT_SPEAK;
+    default:             return CAT_IDLE;
+    }
+}
+
+static int s_cur_cat = -1;
+
+// returns false when the loop was cut short because the conversation moved on
+static bool play(const tdv_loop_t *L, bool rect_mode)
+{
+    acc_t a_dec = {0}, a_copy = {0}, a_push = {0}, a_total = {0};
+    int late = 0, nfr = L->nframes, n = 0;
+    const bool key = L->flags & 1;   // key loop: clear + full redraw; otherwise pure deltas
+    int64_t key_dec = 0, key_copy = 0, key_push = 0;
+    long tiles = 0, push_px = 0;
+    const tdv_frame_t *fr = first_frame(L);
+    if (!fr) return false;
+    job_t j = {fr, 0};
+    xQueueSend(s_jobs, &j, portMAX_DELAY);
+    int64_t start = esp_timer_get_time(), next = start;
+    for (int f = 0; f < nfr; f++) {
+        int sl;
+        xQueueReceive(s_done, &sl, portMAX_DELAY);
+        esp_task_wdt_reset();
+        slot_t *s = &s_slot[sl];
+        // cut to the new state unless we are about to land on the neutral pose anyway
+        if (s_cur_cat >= 0 && f > 0 && ((nfr - f > 10 && wanted_cat() != s_cur_cat) || ui_tap_pending() || (g_sleep_req && audio_play_buffered_ms() == 0))) { nfr = f; break; }
+        int64_t now = esp_timer_get_time();
+        if (now < next) {
+            int64_t wait_ms = (next - now + 999) / 1000;
+            vTaskDelay(pdMS_TO_TICKS(wait_ms));
+        } else if (f > 0 && now - next > 1000) {
+            late++;
+        }
+        int64_t t0 = esp_timer_get_time();
+        next = (t0 > next ? t0 : next) + FRAME_US;
+        if (f == 0 && (L->flags & 1)) memset(s_fb, 0, FB_W * FB_W * 2);  // key frame: clear to black
+        int bx0, by0, bx1, by1;
+        if (s->ok) blit(s, &bx0, &by0, &bx1, &by1); else bx1 = -1;
+        int64_t t1 = esp_timer_get_time();
+        if (f + 1 < nfr) {
+            job_t nj = {following_frame(s->fr, sl ^ 1), sl ^ 1};
+            if (!nj.fr) nfr = f + 1;   // card read failed: end the loop here
+            else xQueueSend(s_jobs, &nj, portMAX_DELAY);
+        }
+        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        if (!rect_mode || (f == 0 && key)) {
+            x0 = 0; y0 = 0; x1 = LCD_W; y1 = LCD_H;
+        } else if (bx1 >= 0) {
+            x0 = bx0 * T; y0 = by0 * T;
+            x1 = (bx1 + 1) * T; y1 = (by1 + 1) * T;
+            if (x1 > LCD_W) x1 = LCD_W;
+            if (y1 > LCD_H) y1 = LCD_H;
+        }
+        ui_bubble_apply(s_fb, FB_W, &x0, &y0, &x1, &y1);   // Wi-Fi setup instructions, when shown
+        if (x1 > x0) lcd_push(x0, y0, x1, y1);
+        int64_t t2 = esp_timer_get_time();
+        int64_t dec = s->us, copy = t1 - t0, push = t2 - t1;
+        if (f == 0 && key) { key_dec = dec; key_copy = copy; key_push = push; }
+        else {
+            n++;
+            acc(&a_dec, dec); acc(&a_copy, copy); acc(&a_push, push);
+            // total = critical path of this frame: decode (other core, overlapped) is counted separately
+            acc(&a_total, copy + push + (dec > push ? dec - push : 0));
+            tiles += s->fr->ntiles; push_px += (long)(x1 - x0) * (y1 - y0);
+        }
+    }
+    int64_t el = esp_timer_get_time() - start;
+    if (n == 0) n = 1;
+    if (s_cur_cat != -1) {   // conversational mode: one short line per loop
+        ESP_LOGI(TAG, "%-10.16s %.1f fps | decode avg %.1f max %.1f | push avg %.1f max %.1f ms | late %d/%d | %ld tiles/fr",
+                 L->name, nfr * 1e6 / el, a_dec.sum / 1000.0 / n, a_dec.max / 1000.0,
+                 a_push.sum / 1000.0 / n, a_push.max / 1000.0, late, n, tiles / n);
+        return nfr == L->nframes;
+    }
+    ESP_LOGI(TAG, "%-10.16s %-5s | %.2f fps | decode avg %.1f max %.1f | copy avg %.1f max %.1f | push avg %.1f max %.1f | total avg %.1f max %.1f ms | late %d/%d | %ld tiles/fr, %ld px pushed/fr",
+             L->name, rect_mode ? "rect" : "full", nfr * 1e6 / el,
+             a_dec.sum / 1000.0 / n, a_dec.max / 1000.0, a_copy.sum / 1000.0 / n, a_copy.max / 1000.0,
+             a_push.sum / 1000.0 / n, a_push.max / 1000.0, a_total.sum / 1000.0 / n, a_total.max / 1000.0,
+             late, n, tiles / n, push_px / n);
+    if (key && s_pack) ESP_LOGI(TAG, "%-10.16s key frame: %d tiles, decode %.1f ms, copy %.1f ms, push %.1f ms | heap internal %u KB, PSRAM %u KB | battery %d mV",
+             L->name, ((const tdv_frame_t *)(s_pack + L->offset))->ntiles, key_dec / 1000.0, key_copy / 1000.0, key_push / 1000.0,
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024), batt_mv());
+    return true;
+}
+
+static const pack_t *scene_pack(const cats_t *c)
+{
+    return c == &s_game_cats ? &s_game_pack : c == &s_set_cats ? &s_set_pack : c == &s_zoe_cats ? &s_zoe_pack :
+           c == &s_story_cats ? &s_story_pack : &s_flash_pack;
+}
+
+// a random loop of the extras pack: an entrance (flag 1) or a surprise (delta loop); false if there is none
+static bool play_extra(bool entrance)
+{
+    if (!s_extra_pack.f) return false;
+    const tdv_loop_t *pick[48];
+    int n = 0;
+    bool party = !entrance && new_year() && esp_random() % 2;   // New Year: one surprise in two is a party one
+    for (int i = 0; i < s_extra_pack.hdr->nloops && n < 48; i++) {
+        const tdv_loop_t *L = &s_extra_pack.loops[i];
+        if (strncmp(L->name, "neutre", 16) && ((L->flags & 1) != 0) == entrance && seasonal(L->name) == party &&
+            !on_request(L->name)) pick[n++] = L;
+    }
+    if (!n) return false;
+    static int last = -1;
+    int k = esp_random() % n;
+    if (n > 1 && k == last) k = (k + 1) % n;   // not the same one twice in a row
+    last = k;
+    const pack_t *was = scene_pack(s_cats);
+    use_pack(&s_extra_pack);
+    int keep = s_cur_cat;
+    s_cur_cat = entrance ? -2 : CAT_IDLE;   // an entrance plays to the end; a surprise gives way to a conversation
+    ESP_LOGI(TAG, "%s: %.16s", entrance ? "entrance" : "surprise", pick[k]->name);
+    sfx_play(pick[k]->name);   // its sound, when the card has one
+    bool done = play(pick[k], true);
+    if (!done) sfx_stop();
+    s_cur_cat = keep;
+    use_pack(was);
+    if (!done) play(&s_loops[s_key], false);   // cut short: back to the neutral pose
+    return true;
+}
+
+// the agent's spectacle tool: that loop of the extras pack, with its sound, played to the end
+static bool play_show_ex(const char *name, bool sound)
+{
+    if (!s_extra_pack.f) return false;
+    const tdv_loop_t *L = NULL;
+    for (int i = 0; i < s_extra_pack.hdr->nloops; i++)
+        if (!strncmp(s_extra_pack.loops[i].name, name, 16) && !(s_extra_pack.loops[i].flags & 1)) L = &s_extra_pack.loops[i];
+    if (!L) { ESP_LOGW(TAG, "show: no loop '%s'", name); return false; }
+    if (s_cats != &s_flash_cats) {   // shows happen at the office desk
+        use_pack(&s_flash_pack); s_cats = &s_flash_cats; s_key = s_cats->key;
+        s_cur_cat = -2; play(&s_loops[s_key], false);
+    }
+    use_pack(&s_extra_pack);
+    int keep = s_cur_cat;
+    s_cur_cat = -2;
+    ESP_LOGI(TAG, "show: %s", name);
+    if (sound) sfx_play_ex(name, true);
+    play(L, true);
+    s_cur_cat = keep;
+    use_pack(&s_flash_pack);
+    return true;
+}
+
+static bool play_show(const char *name) { return play_show_ex(name, true); }
+
+// ---------------------------------------------------------------- touching the office picture
+// Zones of the 360 px office picture (the pack's neutral frame), checked in this order.
+enum { Z_NONE, Z_PAINTING, Z_LAMP, Z_LAPTOP, Z_BOOK, Z_HAT, Z_FACE, Z_EAR, Z_BELLY, Z_FEET, Z_BODY, Z_COUNT };
+static const char *const ZONE_NAMES[Z_COUNT] = {"nothing", "painting", "lamp", "laptop", "book", "hat", "face",
+                                                "left ear", "belly", "feet", "body"};
+static const struct { int z, x0, y0, x1, y1; } ZONES[] = {
+    {Z_PAINTING, 80, 30, 152, 118}, {Z_LAMP, 30, 75, 100, 148}, {Z_LAPTOP, 32, 180, 142, 272}, {Z_LAPTOP, 142, 246, 216, 272},
+    {Z_BOOK, 218, 254, 320, 284}, {Z_HAT, 160, 38, 282, 124}, {Z_FACE, 145, 124, 232, 180}, {Z_EAR, 232, 112, 324, 262},   // his own left ear: the big one on the right
+    {Z_BELLY, 148, 180, 228, 246}, {Z_FEET, 95, 292, 272, 350}, {Z_BODY, 104, 36, 330, 300},
+};
+static int zone_at(int x, int y)
+{
+    for (size_t i = 0; i < sizeof(ZONES) / sizeof(ZONES[0]); i++)
+        if (x >= ZONES[i].x0 && x < ZONES[i].x1 && y >= ZONES[i].y0 && y < ZONES[i].y1) return ZONES[i].z;
+    return Z_NONE;
+}
+
+// any loop of the extras pack by name (also the lamp ones, which start or end on another picture), with its sound
+static bool play_named(const char *name)
+{
+    if (!s_extra_pack.f) return false;
+    const tdv_loop_t *L = NULL;
+    for (int i = 0; i < s_extra_pack.hdr->nloops; i++)
+        if (!strncmp(s_extra_pack.loops[i].name, name, 16)) L = &s_extra_pack.loops[i];
+    if (!L) { ESP_LOGW(TAG, "no loop '%s'", name); return false; }
+    use_pack(&s_extra_pack);
+    int keep = s_cur_cat;
+    s_cur_cat = -2;
+    sfx_play_ex(name, true);
+    play(L, true);
+    s_cur_cat = keep;
+    use_pack(&s_flash_pack);
+    return true;
+}
+
+// a funny reaction to where Lapinou was touched (random among the zone's loops that are on the card)
+static void touch_reaction(int z)
+{
+    static const char *const R[Z_COUNT][4] = {
+        [Z_BOOK] = {"livre"}, [Z_HAT] = {"bonnet"}, [Z_FACE] = {"pouffe"}, [Z_EAR] = {"oreille"},
+        [Z_BELLY] = {"chatouil", "gigote"}, [Z_FEET] = {"gigote", "chatouil"}, [Z_BODY] = {"chatouil", "gigote", "pouffe", "rire"},
+    };
+    int n = 0;
+    while (n < 4 && R[z][n]) n++;
+    if (!n) return;
+    int k = esp_random() % n;
+    for (int i = 0; i < n; i++) if (play_show(R[z][(k + i) % n])) return;   // the first one the card has
+}
+
+// the painting: a funny holiday photo of Lapinou for a second (/sdcard/lapinoo/photos/pNN.jpg, 360 px JPEG)
+static void show_photo(void)
+{
+    static int count = -1, last = -1;
+    char path[48];
+    if (count < 0) {   // how many photos the card holds
+        count = 0;
+        struct stat st;
+        while (count < 99) { snprintf(path, sizeof(path), "/sdcard/lapinoo/photos/p%02d.jpg", count + 1); if (stat(path, &st)) break; count++; }
+        ESP_LOGI(TAG, "%d photo(s) on the card", count);
+    }
+    if (!count) return;
+    int k = esp_random() % count;
+    if (count > 1 && k == last) k = (k + 1) % count;
+    last = k;
+    snprintf(path, sizeof(path), "/sdcard/lapinoo/photos/p%02d.jpg", k + 1);
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    uint8_t *in = heap_caps_malloc(IN_CAP, MALLOC_CAP_SPIRAM);
+    uint8_t *out = heap_caps_aligned_alloc(16, LCD_W * LCD_H * 2, MALLOC_CAP_SPIRAM);
+    size_t len = in ? fread(in, 1, IN_CAP, f) : 0;
+    fclose(f);
+    jpeg_dec_handle_t jd = NULL;
+    jpeg_dec_config_t jc = DEFAULT_JPEG_DEC_CONFIG();
+    jc.output_type = JPEG_PIXEL_FORMAT_RGB565_BE;
+    bool ok = false;
+    if (in && out && len && jpeg_dec_open(&jc, &jd) == JPEG_ERR_OK) {
+        jpeg_dec_io_t io = {.inbuf = in, .inbuf_len = len, .outbuf = out};
+        jpeg_dec_header_info_t info;
+        ok = jpeg_dec_parse_header(jd, &io, &info) == JPEG_ERR_OK && info.width == LCD_W && info.height == LCD_H &&
+             jpeg_dec_process(jd, &io) == JPEG_ERR_OK;
+        jpeg_dec_close(jd);
+    }
+    if (ok) {
+        for (int y = 0; y < LCD_H; y++) memcpy(s_fb + y * FB_W, out + y * LCD_W * 2, LCD_W * 2);
+        ESP_LOGI(TAG, "photo %d", k + 1);
+        sfx_play_ex("photo", true);
+        lcd_push(0, 0, LCD_W, LCD_H);
+        for (int i = 0; i < 12; i++) { esp_task_wdt_reset(); vTaskDelay(pdMS_TO_TICKS(100)); }
+    } else ESP_LOGW(TAG, "photo %s could not be shown", path);
+    free(in); free(out);
+    s_cur_cat = -2;
+    play(&s_loops[s_key], false);   // back to the rabbit
+}
+
+static void push_all(void) { lcd_push(0, 0, LCD_W, LCD_H); }
+
+// "Power Off": screen, sound and Wi-Fi off, deep sleep until the top button is pressed (then a fresh start)
+static void power_off(void)
+{
+    ESP_LOGI(TAG, "power off (press the top button to start again)");
+    net_sleep();
+    audio_set_volume(0);
+    memset(s_fb, 0, FB_W * FB_W * 2);
+    lcd_push(0, 0, LCD_W, LCD_H);
+    backlight(0);
+    while (gpio_get_level(GPIO_NUM_0) == 0) vTaskDelay(pdMS_TO_TICKS(50));   // the finger may still be on it
+    vTaskDelay(pdMS_TO_TICKS(300));
+    esp_sleep_enable_ext0_wakeup(GPIO_NUM_0, 0);
+    esp_deep_sleep_start();
+}
+
+static void open_sd_pack(const char *path, const char *what, pack_t *pk, cats_t *c, const char *const names[NCAT][2])
+{
+    FILE *f = sd_mounted() ? fopen(path, "rb") : NULL;
+    tdv_hdr_t *h = heap_caps_malloc(sizeof(tdv_hdr_t), MALLOC_CAP_SPIRAM);
+    if (f && h && fread(h, sizeof(*h), 1, f) == 1 && !memcmp(h->magic, "TDV1", 4) && h->w == LCD_W && h->tiles_x == TX) {
+        tdv_loop_t *gl = heap_caps_malloc(sizeof(tdv_loop_t) * h->nloops, MALLOC_CAP_SPIRAM);
+        if (gl && fread(gl, sizeof(tdv_loop_t), h->nloops, f) == h->nloops) {
+            *pk = (pack_t){.map = NULL, .hdr = h, .loops = gl, .f = f};
+            use_pack(pk);
+            map_cats(c, names);
+            ESP_LOGI(TAG, "%s scene on the card: %d loops (bravo %s)", what, h->nloops, c->bravo >= 0 ? "yes" : "no");
+            if (c->key < 0) pk->f = NULL;
+            return;
+        }
+    }
+    ESP_LOGI(TAG, "no %s scene on the card (%s)", what, path);
+    if (f) fclose(f);
+}
+
+void app_main(void)
+{
+    // window to reflash over USB if anything below wedges the chip
+    for (int i = 3; i > 0; i--) { ESP_LOGI(TAG, "start in %d s", i); vTaskDelay(pdMS_TO_TICKS(1000)); }
+    sd_start();   // mount the microSD, and copy /sdcard/lapinoo/avatar.tdv into flash if it differs
+    const esp_partition_t *part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, 0x40, "avatar");
+    if (!part) { ESP_LOGE(TAG, "no 'avatar' partition"); return; }
+    esp_partition_mmap_handle_t mh;
+    const void *map;
+    esp_err_t err = esp_partition_mmap(part, 0, part->size, ESP_PARTITION_MMAP_DATA, &map, &mh);
+    if (err != ESP_OK) { ESP_LOGE(TAG, "mmap of %" PRIu32 " KB failed: %s", part->size / 1024, esp_err_to_name(err)); return; }
+    s_flash_pack = (pack_t){.map = map, .hdr = map, .loops = (const tdv_loop_t *)((const tdv_hdr_t *)map + 1)};
+    use_pack(&s_flash_pack);
+    if (memcmp(s_hdr->magic, "TDV1", 4) || s_hdr->w != LCD_W || s_hdr->tile != T || s_hdr->tiles_x != TX) {
+        ESP_LOGE(TAG, "bad TDV1 header (w %d tile %d tiles_x %d) - flash the 360 px .tdv at 0x310000, or put it on the SD as /lapinoo/avatar.tdv", s_hdr->w, s_hdr->tile, s_hdr->tiles_x);
+        return;
+    }
+    s_loops = (const tdv_loop_t *)(s_hdr + 1);
+    ESP_LOGI(TAG, "TDV1: %d loops, partition mapped (%" PRIu32 " KB)", s_hdr->nloops, part->size / 1024);
+    int max_tiles = 0;
+    for (int i = 0; i < s_hdr->nloops; i++) {
+        const tdv_loop_t *L = &s_loops[i];
+        ESP_LOGI(TAG, "  %-10.16s %d frames, %" PRIu32 " KB", L->name, L->nframes, L->size / 1024);
+        const tdv_frame_t *fr = (const tdv_frame_t *)(s_pack + L->offset);
+        for (int f = 0; f < L->nframes; f++) { if (fr->ntiles > max_tiles) max_tiles = fr->ntiles; fr = next_frame(fr); }
+    }
+    ESP_LOGI(TAG, "largest frame: %d tiles", max_tiles);
+
+    ESP_LOGI(TAG, "lcd init");
+    lcd_init();
+    ESP_LOGI(TAG, "lcd ok");
+    s_fb = heap_caps_aligned_alloc(64, FB_W * FB_W * 2, MALLOC_CAP_SPIRAM);
+    assert(s_fb);
+    memset(s_fb, 0, FB_W * FB_W * 2);
+    max_tiles = TX * TX;   // room for any frame, including the game pack's key frame
+    for (int i = 0; i < 2; i++) {
+        s_in[i] = heap_caps_malloc(IN_CAP, MALLOC_CAP_SPIRAM);
+        s_slot[i].cap = (size_t)max_tiles * T * T * 2;
+        s_slot[i].strip = heap_caps_aligned_alloc(16, s_slot[i].cap, MALLOC_CAP_SPIRAM);
+        assert(s_slot[i].strip);
+    }
+    jpeg_dec_config_t jc = DEFAULT_JPEG_DEC_CONFIG();
+    jc.output_type = JPEG_PIXEL_FORMAT_RGB565_BE;   // panel wants big-endian RGB565 (example uses swap_bytes)
+    if (jpeg_dec_open(&jc, &s_jpeg) != JPEG_ERR_OK) { ESP_LOGE(TAG, "jpeg_dec_open failed"); return; }
+
+    esp_err_t nv = nvs_flash_init();
+    if (nv == ESP_ERR_NVS_NO_FREE_PAGES || nv == ESP_ERR_NVS_NEW_VERSION_FOUND) { nvs_flash_erase(); nvs_flash_init(); }
+    audio_start();
+    batt_init();
+    motion_start();
+    ESP_LOGI(TAG, "battery %d mV, %d%%, %d mA", batt_mv(), batt_pct(), batt_ma());
+    ui_init();
+    vTaskPrioritySet(NULL, 8);   // display loop above audio housekeeping on core 0
+    s_jobs = xQueueCreate(2, sizeof(job_t));
+    s_done = xQueueCreate(2, sizeof(int));
+    xTaskCreatePinnedToCore(decoder_task, "dec", 8192, NULL, 5, NULL, 1);
+
+    s_key = find_loop("neutre");
+    s_endort = find_loop("endort"); s_dodo = find_loop("dodo"); s_reveil = find_loop("reveil");
+    bool have_sleep = s_endort >= 0 && s_dodo >= 0 && s_reveil >= 0;
+    ESP_LOGI(TAG, "sleep loops %s", have_sleep ? "present" : "missing (dimmed neutral pose instead)");
+    // ears while waiting for the answer; idle stays on the light "attente" loop (the heavy ear loop at idle
+    // seemed to slow the Wi-Fi link: measured ping 1.7 s with it, 0.1 s without)
+    static const char *const flash_names[NCAT][2] = {{"attente", NULL}, {"ecoute", NULL}, {"oreilles", "reflexion"},
+                                                     {"parole1", "parole2"}, {"tape", NULL}, {"pointe", NULL}};
+    map_cats(&s_flash_cats, flash_names);
+    s_cats = &s_flash_cats;
+    if (s_key < 0 || find_loop("attente") < 0) { ESP_LOGE(TAG, "pack lacks neutre/attente loops"); return; }
+    // scenes on the card, played from there without copying them into flash
+    static const char *const game_names[NCAT][2] = {{"attente", NULL}, {"ecoute", NULL}, {"reflexion", "suspense"},
+                                                    {"parole1", "parole2"}, {"reflexion", NULL}, {"reflexion", NULL}};
+    open_sd_pack("/sdcard/lapinoo/jeu.tdv", "game (rattle)", &s_game_pack, &s_game_cats, game_names);
+    // story time with a big book (agent's mode_histoire tool)
+    static const char *const story_names[NCAT][2] = {{"attente", NULL}, {"ecoute", NULL}, {"tourne", NULL},
+                                                     {"parole1", "parole2"}, {"tourne", NULL}, {"tourne", NULL}};
+    open_sd_pack("/sdcard/lapinoo/histoire.tdv", "story (book)", &s_story_pack, &s_story_cats, story_names);
+    static const char *const set_names[NCAT][2] = {{"attente", NULL}, {"ecoute", NULL}, {"examine", "examine2"},
+                                                   {"parole1", "parole2"}, {"triture", "triture2"}, {"examine", "examine2"}};
+    open_sd_pack("/sdcard/lapinoo/reglages.tdv", "watch settings (levers and knobs)", &s_set_pack, &s_set_cats, set_names);
+    // painter at the easel while Lapinou sends instructions to the picture frames (relay activity "zoe")
+    static const char *const zoe_names[NCAT][2] = {{"attente", NULL}, {"ecoute", NULL}, {"peint", "peint2"},
+                                                   {"parole1", "parole2"}, {"peint", "peint3"}, {"peint2", "peint3"}};
+    open_sd_pack("/sdcard/lapinoo/peintre.tdv", "painter (Zoetropes)", &s_zoe_pack, &s_zoe_cats, zoe_names);
+    // extras: entrances at power-on (loops with flag 1: they start on their own picture and end on the
+    // neutral pose) and little surprises now and then at rest (sneeze, yawn, butterfly...: plain deltas)
+    open_sd_pack("/sdcard/lapinoo/extras.tdv", "extras (entrances, surprises)", &s_extra_pack, &s_extra_cats, game_names);
+    use_pack(&s_flash_pack);
+
+    bool entrance = s_extra_pack.f != NULL;
+    if (entrance) {   // the entrance starts from black: show it, so the backlight goes on before it plays
+        memset(s_fb, 0, FB_W * FB_W * 2);
+        lcd_push(0, 0, LCD_W, LCD_H);
+    } else {
+        play(&s_loops[s_key], false);   // neutral pose, full screen
+    }
+    {
+        nvs_handle_t h;
+        if (nvs_open("ui", NVS_READONLY, &h) == ESP_OK) { uint8_t b; if (nvs_get_u8(h, "bright", &b) == ESP_OK && b >= 25) s_bright = b; nvs_close(h); }
+    }
+    backlight(s_bright);            // backlight only once the first frame is on the panel
+    sd_bench(s_pack, part->size);   // log SD vs flash read speed (only when a card is mounted)
+    net_start();
+    xTaskCreatePinnedToCoreWithCaps(sfx_task, "sfx", 4096, NULL, 4, &s_sfx_task, 0, MALLOC_CAP_SPIRAM);
+    esp_task_wdt_add(NULL);   // display loop must never block > 5 s: panic with a backtrace instead of freezing
+    if (entrance && !play_extra(true)) play(&s_loops[s_key], false);   // an entrance from the card
+    int64_t last_log = 0;
+    for (unsigned turn = 0;; turn++) {
+        ui_tap_t tap;
+        int64_t now = esp_timer_get_time(), act = net_last_activity();
+        if (ui_last_touch_us() > act) act = ui_last_touch_us();
+        if (motion_last_move_us() > act) act = motion_last_move_us();
+        if (g_sleep_req && audio_play_buffered_ms() == 0) {   // asked by voice: sleep once the goodbye has played
+            vTaskDelay(pdMS_TO_TICKS(1500));
+            g_sleep_req = false;
+            g_sleep = true;
+            tap.x = tap.y = -1;
+        } else if (!net_session_active() && !g_ringing && !net_portal_active() && now - act > AUTO_SLEEP_US && !on_usb()) {
+            ESP_LOGI(TAG, "3 min without activity: sleep");
+            g_sleep = true;
+            tap.x = tap.y = -1;
+        } else if (!ui_get_tap(&tap, 0)) tap.x = -2;
+        else if (g_ringing) { g_ring_ack = true; continue; }   // a tap stops a ringing alarm, no menu
+        bool lamp = false;   // put to sleep by switching the lamp off: the dark room stays on screen
+        if (tap.x != -2 && !g_sleep) {
+            // a tap on the office picture: what was touched decides (the settings from the laptop, and from
+            // anywhere in the other scenes)
+            int z = s_cats == &s_flash_cats ? zone_at(tap.x, tap.y) : Z_LAPTOP;
+            ESP_LOGI(TAG, "touch (%d,%d): %s", tap.x, tap.y, ZONE_NAMES[z]);
+            if (z == Z_NONE) continue;
+            if (z == Z_PAINTING) { show_photo(); continue; }
+            if (z == Z_LAMP) {
+                if (play_named("eteint")) { lamp = true; g_sleep = true; }
+                else continue;
+            } else if (z != Z_LAPTOP) {
+                touch_reaction(z);
+                continue;
+            } else {
+                ui_hooks_t hk = {.bright_get = screen_brightness, .bright_set = screen_set_brightness,
+                                 .batt_pct = batt_pct, .batt_ma = batt_ma, .push = push_all};
+                int r = ui_settings(s_fb, FB_W, &hk);
+                while (ui_get_tap(&tap, 0)) {}
+                if (r == UI_SLEEP) g_sleep = true;
+                else if (r == UI_POWEROFF) power_off();
+                else if (r == UI_WIFI_NEW) net_portal_new();
+            }
+        }
+        if (tap.x != -2) {
+            s_cur_cat = -2;
+            if (!lamp) play(&s_loops[s_key], false);   // redraw the rabbit
+            if (g_sleep) {
+                // asleep: no conversation, Wi-Fi off, screen at 10 %, speaker muted unless an alarm is set;
+                // falls asleep, breathes a few seconds, then holds the sleeping pose (no redraw) until woken
+                // by a shake, the top button, a tap or an alarm
+                net_sleep();
+                if (s_cats != &s_flash_cats) {   // the sleep loops are in the office scene
+                    use_pack(&s_flash_pack); s_cats = &s_flash_cats; s_key = s_cats->key;
+                    s_cur_cat = -2; play(&s_loops[s_key], false);
+                }
+                ESP_LOGI(TAG, "sleep (alarms set: %d)", tools_alarm_count());
+                while (ui_get_tap(&tap, 200)) {}   // drop the tap that chose Dodo
+                g_wake_req = false;
+                lcd_brightness(255 * 10 / 100);
+                if (!tools_alarm_count()) audio_set_volume(0);
+                s_cur_cat = -2;   // no cutting: the sleep poses must match
+                bool woken = false;
+                if (have_sleep && !lamp) {
+                    play(&s_loops[s_endort], true);
+                    for (int i = 0; i < 2 && !g_wake_req && !ui_tap_pending(); i++) play(&s_loops[s_dodo], true);
+                }
+                while (!woken) {   // still image: nothing to draw, the display loop just waits
+                    esp_task_wdt_reset();
+                    if (g_wake_req) woken = true;
+                    else if (ui_get_tap(&tap, 100)) woken = true;
+                }
+                while (ui_get_tap(&tap, 0)) { if (g_ringing) g_ring_ack = true; }
+                g_sleep = false; g_wake_req = false;
+                ESP_LOGI(TAG, "wake");
+                net_wake();   // Wi-Fi joins the strongest access point while the rabbit wakes up
+                lcd_brightness(s_bright);
+                ui_set_level(ui_level(), false);
+                if (!lamp) sfx_play("reveil");   // birdsong, when the card has it
+                if (lamp) { if (!play_named("rallume")) play(&s_loops[s_key], false); }   // lamp back on
+                else if (have_sleep) play(&s_loops[s_reveil], true);
+            }
+            continue;
+        }
+        {   // scenes: game (agent's mode_jeu tool) or watch settings (a watch tool ran, kept while the answer is spoken);
+            // switching is a full redraw of the other pack's key frame
+            int64_t now = esp_timer_get_time();
+            static int64_t set_until;
+            if (g_settings_t && now - g_settings_t < 6000000) set_until = now + 3000000;
+            if (s_cats == &s_set_cats && (g_link_state == LINK_SPEAKING || g_link_state == LINK_THINKING)) set_until = now + 3000000;
+            if (!net_session_active()) set_until = 0;
+            static int64_t zoe_until;
+            if (g_zoe_t && now - g_zoe_t < 6000000) zoe_until = now + 3000000;
+            if (s_cats == &s_zoe_cats && (g_link_state == LINK_SPEAKING || g_link_state == LINK_THINKING)) zoe_until = now + 3000000;
+            if (!net_session_active()) zoe_until = 0;
+            cats_t *want = g_story && s_story_pack.f ? &s_story_cats : g_game && s_game_pack.f ? &s_game_cats : now < zoe_until && s_zoe_pack.f ? &s_zoe_cats :
+                           now < set_until && s_set_pack.f ? &s_set_cats : &s_flash_cats;
+            if (want != s_cats) {
+                ESP_LOGI(TAG, "scene: %s", want == &s_game_cats ? "game (rattle, from the card)" :
+                                           want == &s_set_cats ? "watch settings (from the card)" :
+                                           want == &s_zoe_cats ? "painter (from the card)" :
+                                           want == &s_story_cats ? "story (from the card)" : "office");
+                s_cur_cat = -2;
+                // leaving a card scene for the office: its "sortie" transition ends on the office pose
+                const pack_t *old = scene_pack(s_cats);
+                int out = want == &s_flash_cats && old != &s_flash_pack ? find_loop("sortie") : -1;
+                bool landed = out >= 0 && play(&s_loops[out], true);
+                use_pack(scene_pack(want));
+                s_cats = want;
+                s_key = s_cats->key;
+                // entering a card scene from the office: its "entree" transition ends on its own pose
+                int in = old == &s_flash_pack ? find_loop("entree") : -1;
+                int in2 = in >= 0 ? find_loop("entree2") : -1;   // a gag variant now and then (book upside down...)
+                if (in2 >= 0 && esp_random() % 3 == 0) in = in2;
+                if (in >= 0) landed = play(&s_loops[in], true);
+                else if (want != &s_flash_cats) landed = false;
+                if (!landed) play(&s_loops[s_key], false);
+            }
+        }
+        {   // a show the agent asked for, once its sentence has been spoken
+            static int64_t quiet_since, asked, spoke;
+            int64_t now = esp_timer_get_time();
+            if (!g_show[0]) asked = spoke = 0;
+            else if (!asked) asked = now;
+            bool talking = audio_play_buffered_ms() > 0 && !s_sfx_on;   // the link state may lag on weak Wi-Fi: trust the speaker
+            if (asked && talking) spoke = now;
+            if (!g_show[0] || talking) quiet_since = now;
+            // after the announcement has been spoken (or 5 s without one)
+            if (g_show[0] && now - quiet_since > 800000 && (spoke || now - asked > 6000000)) {
+                char nm[12];
+                snprintf(nm, sizeof(nm), "%s", g_show);
+                g_show[0] = 0;
+                if (play_show(nm)) continue;
+            }
+        }
+        {   // close the story book once the story has been told (quiet for 2.5 s)
+            static int64_t quiet, asked;
+            static bool spoke;
+            int64_t now = esp_timer_get_time();
+            if (!g_story_close) { asked = 0; spoke = false; }
+            else if (!asked) asked = now;
+            if (g_story_close && audio_play_buffered_ms() > 0) spoke = true;
+            if (!g_story_close || audio_play_buffered_ms() > 0) quiet = now;
+            else if ((spoke && now - quiet > 2500000) || now - asked > 20000000) { g_story = false; g_story_close = false; }
+        }
+        if (g_ringing && !g_sleep && play_show_ex("alarme", false)) continue;   // a timer or alarm rings: the bell
+        {   // midnight on New Year's Eve: confetti, whatever the hour
+            static bool done;
+            time_t t = time(NULL);
+            struct tm lt;
+            localtime_r(&t, &lt);
+            if (lt.tm_year > 124 && lt.tm_mon == 0 && lt.tm_mday == 1 && lt.tm_hour == 0 && lt.tm_min == 0 && !done && !g_sleep &&
+                !net_session_active()) {
+                done = true;
+                if (play_show("nouvelan")) continue;
+            }
+        }
+        int c = wanted_cat();
+        {   // now and then at rest, a little surprise from the card
+            // on USB-C: every 1 to 3 min, for ever; on battery: one or two in the 3 min before sleeping
+            static int64_t next_surprise, seen_act;
+            static int since_act;
+            int64_t now = esp_timer_get_time(), act = net_last_activity();
+            if (ui_last_touch_us() > act) act = ui_last_touch_us();
+            if (motion_last_move_us() > act) act = motion_last_move_us();
+            bool usb = on_usb();
+            if (act != seen_act) {   // someone was there: start again
+                seen_act = act; since_act = 0;
+                int64_t first = act + (usb ? 60 : 40 + esp_random() % 20) * 1000000LL;
+                if (!next_surprise || next_surprise > first || !usb) next_surprise = first;
+            }
+            if (c == CAT_IDLE && s_cats == &s_flash_cats && !net_session_active() && !g_sleep && now > next_surprise &&
+                (usb || since_act < 2)) {
+                since_act++;
+                next_surprise = now + (usb ? 60 + esp_random() % 120 : 55 + esp_random() % 25) * 1000000LL;
+                if (esp_random() % 4 == 0) {   // sometimes a little tune instead (mus1..mus6)
+                    char m[8];
+                    snprintf(m, sizeof(m), "mus%u", (unsigned)(1 + esp_random() % 6));
+                    sfx_play(m);
+                } else if (play_extra(false)) continue;
+            }
+        }
+        s_cur_cat = c;
+        int li = s_cats->loop_of[c][turn % s_cats->nloop_of[c]];
+        if (g_bravo) {
+            g_bravo = false;
+            int b = s_cats->bravo2 >= 0 && esp_random() % 2 ? s_cats->bravo2 : s_cats->bravo;
+            if (b >= 0) { li = b; s_cur_cat = -2; }
+        }
+        if (g_rate) { g_rate = false; if (s_cats->rate >= 0) { li = s_cats->rate; s_cur_cat = -2; } }
+        if (!play(&s_loops[li], true)) {
+            // cut mid-loop: the screen is not on the neutral pose, redraw it before the next delta loop
+            s_cur_cat = -2;   // keep the short log, no cutting during the key frame
+            play(&s_loops[s_key], false);
+        }
+        if (esp_timer_get_time() - last_log > 30000000) {
+            last_log = esp_timer_get_time();
+            ESP_LOGI(TAG, "link %d | heap internal %u KB (min %u KB), PSRAM %u KB | battery %d mV %d%% %d mA", g_link_state,
+                     (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                     (unsigned)(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                     (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024), batt_mv(), batt_pct(), batt_ma());
+        }
+    }
+}
