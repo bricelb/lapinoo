@@ -122,6 +122,8 @@ int audio_speech_held_ms(void) { return s_hold ? (int)((esp_timer_get_time() - s
 // when the speaker last sent out voice that can be heard (not the silence between sentences): the mouth
 // follows this, not the buffer, which fills seconds before the voice is heard
 static volatile int64_t s_voice_out_t;
+static volatile bool s_fx_voice;   // the sound ring holds one of his recorded phrases
+void audio_sfx_set_voice(bool v) { s_fx_voice = v; }
 int64_t audio_voice_out_us(void) { return s_voice_out_t; }
 
 void audio_play_flush(void)
@@ -222,6 +224,15 @@ static void spk_task(void *arg)
             if (e / (n / 4) > 300) {
                 int64_t t = esp_timer_get_time();
                 if (t - s_voice_out_t > 620000) ESP_LOGI(TAG, "sync: voice on at %lld ms", t / 1000);
+                s_voice_out_t = t;
+            }
+        }
+        if (nf > 0 && s_fx_voice) {   // a recorded phrase in his voice: the mouth follows it too
+            int64_t e = 0;
+            for (int i = 0; i < nf; i += 4) { int32_t v = s_fx[(s_fx_rd + i) % FX_SAMPLES]; e += v < 0 ? -v : v; }
+            if (e / ((nf + 3) / 4) > 300) {
+                int64_t t = esp_timer_get_time();
+                if (t - s_voice_out_t > 620000) ESP_LOGI(TAG, "sync: phrase on at %lld ms", t / 1000);
                 s_voice_out_t = t;
             }
         }

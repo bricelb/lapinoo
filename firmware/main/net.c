@@ -196,6 +196,19 @@ static void send_ring_text(void)
     free(js); cJSON_Delete(o);
 }
 
+// the language he speaks now, from his last sentence: his recorded phrases are in the same one
+static volatile bool s_lang_en;
+bool net_lang_en(void) { return s_lang_en; }
+static bool looks_english(const char *t)
+{
+    static const char *const fr[] = {" le ", " la ", " les ", " tu ", " je ", " est ", " pas ", "c'est", " un ", " une ", " et ", "é", "è", "à", "ç", "ê"};
+    static const char *const en[] = {" the ", " you ", " is ", " it's", " and ", " a ", " to ", " of ", " that ", " what ", "I'm", " are "};
+    int f = 0, e = 0;
+    for (size_t i = 0; i < sizeof(fr) / sizeof(fr[0]); i++) if (strstr(t, fr[i])) f++;
+    for (size_t i = 0; i < sizeof(en) / sizeof(en[0]); i++) if (strstr(t, en[i])) e++;
+    return e > f;
+}
+
 static void on_json(const char *txt, int len)
 {
     cJSON *m = cJSON_ParseWithLength(txt, len);
@@ -224,6 +237,7 @@ static void on_json(const char *txt, int len)
     } else if (!strcmp(type, "user_text") || !strcmp(type, "agent_text")) {
         const char *t = cJSON_GetStringValue(cJSON_GetObjectItem(m, "text"));
         ESP_LOGI(TAG, "%s: %s", type[0] == 'u' ? "you" : "agent", t ? t : "");
+        if (t && type[0] == 'a' && strlen(t) > 12) s_lang_en = looks_english(t);
         if (t && strcmp(t, "...")) s_last_activity = esp_timer_get_time();
     } else if (!strcmp(type, "ready")) {
         ESP_LOGI(TAG, "conversation ready");
@@ -273,7 +287,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
         char hello[160];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 1.8\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"boot\":%u,\"rssi\":%d}", (unsigned)boot_id(), ap.rssi);
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 1.9\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"boot\":%u,\"rssi\":%d}", (unsigned)boot_id(), ap.rssi);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;
         s_ws_up = true;

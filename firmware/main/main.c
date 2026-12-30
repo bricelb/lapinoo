@@ -398,10 +398,13 @@ static void map_cats(cats_t *c, const char *const names[NCAT][2])
 
 // ---- little sounds from the card: /sdcard/lapinoo/snd/<name>.pcm, mono PCM16 16 kHz
 static bool s_reacted;            // a quiz reaction (bravo, pout) played this turn
+static char s_react_phrase;       // its recorded phrase, still to say
 static volatile bool s_sfx_on;     // a card sound is playing: the speaker buffer is not speech
 static volatile bool s_sfx_stop;
 static volatile bool s_sfx_force;  // asked by the agent: plays even during a conversation
 static char s_sfx_name[16];
+static volatile bool s_sfx_voice;  // the sound is one of his recorded phrases: the mouth moves with it
+static bool s_next_voice;          // (for the next sfx_play_ex)
 static TaskHandle_t s_sfx_task;
 
 static void sfx_task(void *arg)
@@ -414,6 +417,7 @@ static void sfx_task(void *arg)
         FILE *f = sd_mounted() ? fopen(path, "rb") : NULL;
         if (!f) { s_sfx_on = false; s_sfx_force = false; continue; }
         ESP_LOGI(TAG, "sound: %s", s_sfx_name);
+        audio_sfx_set_voice(s_sfx_voice);
         size_t n;
         // quiet in a conversation unless the agent asked for it; and always once the voice plays
         #define SFX_QUIET() ((!s_sfx_force && net_session_active()) || (audio_play_buffered_ms() > 0 && !audio_speech_held()))
@@ -425,6 +429,8 @@ static void sfx_task(void *arg)
         if (s_sfx_stop || SFX_QUIET() || g_sleep) audio_sfx_flush();
         while (audio_sfx_buffered_ms() > 0 && !s_sfx_stop && !SFX_QUIET()) vTaskDelay(pdMS_TO_TICKS(20));
         if (s_sfx_stop) audio_sfx_flush();
+        audio_sfx_set_voice(false);
+        s_sfx_voice = false;
         s_sfx_on = false;
         s_sfx_force = false;
     }
@@ -462,6 +468,8 @@ static bool on_request(const char *name)
 static void sfx_play_ex(const char *name, bool force)
 {
     if (!s_sfx_task || s_sfx_on || (!force && (net_session_active() || quiet_hours()))) return;
+    s_sfx_voice = s_next_voice;
+    s_next_voice = false;
     s_sfx_force = force;
     snprintf(s_sfx_name, sizeof(s_sfx_name), "%.8s", name);
     s_sfx_stop = false;
@@ -469,6 +477,22 @@ static void sfx_play_ex(const char *name, bool force)
     xTaskNotifyGive(s_sfx_task);
 }
 static void sfx_play(const char *name) { sfx_play_ex(name, false); }
+
+// one of his recorded phrases from the card (snd/v<lang><kind><1-4>.pcm: "vfb2" = French bravo n. 2), in the
+// language he speaks now; kind b = bravo, r = missed, w = a wait ("Hmm, voyons voir...")
+static void phrase_play(char kind)
+{
+    static int last[3];
+    int k = kind == 'b' ? 0 : kind == 'r' ? 1 : 2;
+    int n = 1 + esp_random() % 4;
+    if (n == last[k]) n = n % 4 + 1;
+    last[k] = n;
+    char nm[8];
+    snprintf(nm, sizeof(nm), "v%c%c%d", net_lang_en() ? 'e' : 'f', kind, n);
+    if (!s_sfx_task || s_sfx_on) return;
+    s_next_voice = true;
+    sfx_play_ex(nm, true);
+}
 
 static void sfx_stop(void)
 {
@@ -1074,6 +1098,26 @@ void app_main(void)
             else if (!since) since = now;
             else if (!played && now - since > 1200000 && !s_sfx_on && !g_bravo && !g_rate) { played = true; sfx_play_ex("reflech", true); }
         }
+        {   // his recorded phrases fill the waits: after a quiz reaction, and when an answer is slow to come
+            // (the agent searching the web, a slow Wi-Fi): once per wait, and never over his voice
+            static int64_t wait_since, said_t;
+            static bool filled;
+            int64_t now = esp_timer_get_time();
+            int64_t heard = audio_voice_out_us();
+            bool voice_now = heard && now - heard < 700000;
+            bool waiting = net_session_active() && !voice_now && !g_ringing &&
+                           (audio_speech_held() || g_link_state == LINK_THINKING ||
+                            (g_link_state == LINK_SPEAKING && audio_play_buffered_ms() == 0 && audio_answer_open()));
+            if (!waiting) { wait_since = 0; filled = false; if (voice_now && !s_sfx_voice) s_react_phrase = 0; }
+            else if (!wait_since) wait_since = now;
+            if (waiting && !s_sfx_on && s_react_phrase) {
+                phrase_play(s_react_phrase);
+                s_react_phrase = 0; filled = true; said_t = now;
+            } else if (waiting && !filled && !s_sfx_on && !g_show[0] && now - wait_since > 3000000 && now - said_t > 4000000) {   // (a mime fills it already)
+                phrase_play('w');
+                filled = true; said_t = now;
+            }
+        }
         {   // now and then at rest, a little surprise from the card
             // on USB-C: every 1 to 3 min, for ever; on battery: one or two in the 3 min before sleeping
             static int64_t next_surprise, seen_act;
@@ -1112,6 +1156,7 @@ void app_main(void)
             sfx_stop();
             sfx_play_ex(g_bravo ? "bravo" : "rate", true);
             s_reacted = true;
+            s_react_phrase = g_bravo ? 'b' : 'r';   // "Bravo !" / "Raté !" once the animation is over
         }
         if (g_bravo) {
             g_bravo = false;
@@ -1119,7 +1164,11 @@ void app_main(void)
             if (b >= 0) { li = b; s_cur_cat = -2; }
         }
         if (g_rate) { g_rate = false; if (s_cats->rate >= 0) { li = s_cats->rate; s_cur_cat = -2; } }
-        if (!play(&s_loops[li], true)) {
+        bool react = s_cur_cat == -2;   // a bravo or a pout: gives way to his voice if it comes during it
+        if (react) { s_cut_on_voice = true; s_cut_after = esp_timer_get_time(); }
+        bool whole = play(&s_loops[li], true);
+        s_cut_on_voice = false;
+        if (!whole) {
             // cut mid-loop: the screen is not on the neutral pose, redraw it before the next delta loop
             s_cur_cat = -2;   // keep the short log, no cutting during the key frame
             play(&s_loops[s_key], false);
