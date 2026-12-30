@@ -12,6 +12,7 @@
 #include "freertos/queue.h"
 #include "freertos/idf_additions.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_wifi.h"
 #include "esp_http_server.h"
 #include "esp_mac.h"
@@ -36,6 +37,13 @@ int batt_mv(void), batt_pct(void), batt_ma(void);   // main.c (BQ27220 gauge)
 #include "tools.h"
 
 static const char *TAG = "net";
+// a number drawn at start-up: the relay resumes a conversation only for the same run of the watch
+static uint32_t boot_id(void)
+{
+    static uint32_t id;
+    if (!id) id = esp_random() | 1;
+    return id;
+}
 
 #define FRAME_BYTES 640
 
@@ -260,7 +268,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
         char hello[160];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 1.1\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"rssi\":%d}", ap.rssi);
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 1.4\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"boot\":%u,\"rssi\":%d}", (unsigned)boot_id(), ap.rssi);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;
         s_ws_up = true;

@@ -108,6 +108,11 @@ void audio_speech_release(void)
 
 bool audio_speech_held(void) { return s_hold; }
 
+// when the speaker last sent out voice that can be heard (not the silence between sentences): the mouth
+// follows this, not the buffer, which fills seconds before the voice is heard
+static volatile int64_t s_voice_out_t;
+int64_t audio_voice_out_us(void) { return s_voice_out_t; }
+
 void audio_play_flush(void)
 {
     xSemaphoreTake(s_ring_mx, portMAX_DELAY);
@@ -198,6 +203,15 @@ static void spk_task(void *arg)
             buf[i * SPK_CH + 1] = v;
             buf[i * SPK_CH + 2] = 0;
             buf[i * SPK_CH + 3] = 0;
+        }
+        if (n > 0) {   // voice actually going out: loud enough to be heard
+            int64_t e = 0;
+            for (int i = 0; i < n; i += 4) { int32_t v = s_ring[(s_rd + i) % RING_SAMPLES]; e += v < 0 ? -v : v; }
+            if (e / (n / 4) > 300) {
+                int64_t t = esp_timer_get_time();
+                if (t - s_voice_out_t > 620000) ESP_LOGI(TAG, "sync: voice on at %lld ms", t / 1000);
+                s_voice_out_t = t;
+            }
         }
         s_rd += n;
         s_fx_rd += nf;

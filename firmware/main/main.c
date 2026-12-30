@@ -481,19 +481,18 @@ static int wanted_cat(void)
 {
     // a card sound is not speech (it has its own ring): it never changes the pose. It used to force the
     // waiting pose, which put the "attente" scene right after a quiz reaction.
-    static int64_t heard;   // last time speech was playing: Wi-Fi gaps must not flip the mouth on and off
-    int64_t now = esp_timer_get_time();
-    if (audio_play_buffered_ms() > 60 && !audio_speech_held()) heard = now;
-    if (heard && now - heard < 1500000) return CAT_SPEAK;
+    // the mouth follows the voice really coming out of the speaker (its level, frame by frame), with 120 ms
+    // for the speaker's own buffer, and stays open over the short pauses between words (500 ms)
+    int64_t now = esp_timer_get_time(), heard = audio_voice_out_us();
+    if (heard && now - heard < 500000 + 120000 && now > 0) return CAT_SPEAK;
     if (g_activity && esp_timer_get_time() - g_activity_t < 8000000 && g_link_state != LINK_LISTENING)
         return g_activity == ACTIVITY_READ ? CAT_READ : CAT_ACT;
     switch (g_link_state) {
     case LINK_LISTENING: return CAT_LISTEN;
     case LINK_THINKING:  return CAT_THINK;
-    case LINK_SPEAKING:   // still receiving the answer; but no mouth moving without sound: once nothing has
-                          // played for 2 s (a short answer, or the link dropped), he listens
-        if (audio_speech_held()) return CAT_THINK;
-        return heard && now - heard > 2000000 ? CAT_LISTEN : CAT_SPEAK;
+    case LINK_SPEAKING:   // still receiving the answer
+        // the voice itself is handled above: no voice out now (a pause, a Wi-Fi gap, the end) = mouth closed
+        return audio_speech_held() ? CAT_THINK : CAT_LISTEN;
     default:             return CAT_IDLE;
     }
 }
@@ -1068,6 +1067,13 @@ void app_main(void)
                     sfx_play(m);
                 } else if (play_extra(false)) continue;
             }
+        }
+        {   // how far the mouth is from the voice (USB log "sync:")
+            static int last_c = -1;
+            if ((c == CAT_SPEAK) != (last_c == CAT_SPEAK))
+                ESP_LOGI(TAG, "sync: mouth %s at %lld ms (voice last out %lld ms before)", c == CAT_SPEAK ? "on" : "off",
+                         esp_timer_get_time() / 1000, (esp_timer_get_time() - audio_voice_out_us()) / 1000);
+            last_c = c;
         }
         s_cur_cat = c;
         int li = s_cats->loop_of[c][turn % s_cats->nloop_of[c]];

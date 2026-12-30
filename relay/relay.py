@@ -190,6 +190,8 @@ class Session:
         self.bye = False
         self.parked_at = None       # the link dropped: kept RESUME_S for the watch to come back (handle_ws)
         self.held = []              # messages for the watch while it was away
+        self.boot = None            # the watch's run (hello "boot"): a restarted watch gets a new conversation
+        self.resume_check = False
         self.uplink_buf = bytearray()
         self.preroll = bytearray()  # last PREROLL_MS of watch audio while idle
         self.loud = 0               # consecutive loud 20 ms frames while idle
@@ -273,6 +275,7 @@ class Session:
         self.dev, self.parked_at = dev, None
         self.state, self.watch_buf_ms, self.sent_since_buf_ms = None, None, 0
         self.codec = None   # speech waits for the new hello
+        self.resume_check = True   # the hello tells whether it is the same run of the watch
         self.bye = False
         log.info("watch back after %.0f s: same conversation%s", gone, " (its answer was cut)" if cut else "")
         await self.to_watch({"type": "ready"})
@@ -369,6 +372,17 @@ class Session:
                     self.codec = "adpcm" if m.get("codec") == "adpcm" else "pcm"
                     self.pieces = m.get("sentence") == "pieces"
                     self.resume_ok = bool(m.get("resume"))
+                    boot = m.get("boot")
+                    if self.resume_check and boot != self.boot and self.el is not None:
+                        # the watch restarted (it lost what it was doing): a fresh conversation, with its greeting
+                        log.info("the watch restarted: new conversation")
+                        if self.el_task:
+                            self.el_task.cancel()
+                        await self.close_conversation("watch restarted")
+                        self.drop_speech()
+                        self.codec = "adpcm" if m.get("codec") == "adpcm" else "pcm"
+                        await self.open_conversation()
+                    self.boot, self.resume_check = boot, False
                     await self.push_pending()
                 elif t == "tool_result" and self.el is not None:
                     await self.el.send_json({"type": "client_tool_result", "tool_call_id": m.get("id"),
