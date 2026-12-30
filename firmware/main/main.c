@@ -487,6 +487,14 @@ static int wanted_cat(void)
     if (heard && now - heard < 500000 + 120000 && now > 0) return CAT_SPEAK;
     if (g_activity && esp_timer_get_time() - g_activity_t < 8000000 && g_link_state != LINK_LISTENING)
         return g_activity == ACTIVITY_READ ? CAT_READ : CAT_ACT;
+    // in a game, the turns are shown one by one: waiting for the answer (attente, suspense), hearing it
+    // (ecoute), working out the reaction (reflexion), then the reaction and the voice
+    if (g_game && (g_link_state == LINK_LISTENING || (g_link_state == LINK_SPEAKING && !audio_speech_held()))) {
+        if (net_user_talking()) return CAT_LISTEN;
+        int64_t end = net_sentence_end_us();
+        if (end && now - end < 6000000) return CAT_THINK;   // sent: the reaction is on its way
+        return CAT_IDLE;
+    }
     switch (g_link_state) {
     case LINK_LISTENING: return CAT_LISTEN;
     case LINK_THINKING:  return CAT_THINK;
@@ -518,7 +526,8 @@ static bool play(const tdv_loop_t *L, bool rect_mode)
         esp_task_wdt_reset();
         slot_t *s = &s_slot[sl];
         // cut to the new state unless we are about to land on the neutral pose anyway
-        if (s_cur_cat >= 0 && f > 0 && ((nfr - f > 10 && wanted_cat() != s_cur_cat) || ui_tap_pending() || (g_sleep_req && audio_play_buffered_ms() == 0))) { nfr = f; break; }
+        // (a quiz reaction cuts too: it plays when the answer is heard, not at the end of the thinking loop)
+        if (s_cur_cat >= 0 && f > 0 && ((nfr - f > 10 && wanted_cat() != s_cur_cat) || ui_tap_pending() || g_bravo || g_rate || (g_sleep_req && audio_play_buffered_ms() == 0))) { nfr = f; break; }
         int64_t now = esp_timer_get_time();
         if (now < next) {
             int64_t wait_ms = (next - now + 999) / 1000;

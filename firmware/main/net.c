@@ -98,6 +98,10 @@ static void up_piece(int16_t *pcm, int samples, int kind)
     if (xQueueSend(s_up, &u, 0) != pdTRUE) s_up_drops++;
 }
 
+static volatile bool s_mic_rec;   // the user is speaking (a sentence is being recorded)
+bool net_user_talking(void) { return s_mic_rec; }
+int64_t net_sentence_end_us(void) { return s_mic_t0; }
+
 static void on_mic_frame(const int16_t *pcm, int samples)
 {
     static int16_t *pre;            // last PRE_FRAMES frames
@@ -105,6 +109,7 @@ static void on_mic_frame(const int16_t *pcm, int samples)
     static bool rec;
     static int64_t spoke_t;
     if (!pre) pre = heap_caps_malloc(PRE_FRAMES * FRAME_BYTES, MALLOC_CAP_SPIRAM);
+    s_mic_rec = rec;
     if (!s_ws_up || !pre || !s_utt_buf[2]) { rec = false; loud = 0; return; }
     int64_t now = esp_timer_get_time();
     if (audio_play_buffered_ms() > 0 || audio_sfx_buffered_ms() > 0) spoke_t = now;   // speech or a sound
@@ -268,7 +273,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
         char hello[160];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 1.4\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"boot\":%u,\"rssi\":%d}", (unsigned)boot_id(), ap.rssi);
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 1.6\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"boot\":%u,\"rssi\":%d}", (unsigned)boot_id(), ap.rssi);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;
         s_ws_up = true;
