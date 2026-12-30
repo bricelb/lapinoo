@@ -46,12 +46,31 @@ le reste et ne laisse jamais sortir une clé d'API.
    `talk.py` permet déjà de parler à Lapinou depuis un ordinateur.
 3. **Accès depuis l'extérieur** : un tunnel ou un reverse proxy en HTTPS vers le port 8780, pour que la montre
    joigne le relais en `wss://` hors de chez toi.
-4. **Animations** : fabrique le pack `avatar.tdv` (et, si tu veux, les scènes de la carte SD) avec les outils de
-   `tools/`. Les images et vidéos de Lapinou ne sont pas dans ce dépôt.
+4. **Animations et sons** : télécharge-les depuis la [release media-v0.2](https://github.com/bricelb/lapinoo/releases/tag/media-v0.2)
+   (voir ci-dessous).
 5. **Firmware** : suis [`firmware/README.md`](firmware/README.md) : générer `secrets/nvs_cfg.bin` (Wi-Fi, adresse
    du relais, jeton), compiler avec ESP-IDF 5.5, flasher.
 6. **Premier démarrage** : sans Wi-Fi connu, la montre ouvre le réseau `LAPINOO-XXXX` ; connecte-toi et ouvre
    <http://192.168.4.1> pour choisir le Wi-Fi. Touche l'écran ou appuie sur le bouton du haut pour parler.
+
+## Animations et sons
+
+La [release media-v0.2](https://github.com/bricelb/lapinoo/releases/tag/media-v0.2) contient :
+
+- `lapinoo-sd-card.zip` : tout le contenu de la carte microSD, rangé comme sur la carte (`lapinoo/…`) : le pack
+  principal, les scènes (jeu, histoire, réglages, peintre, extras), les sons et les tableaux du chevalet.
+- `avatar.tdv` : le pack principal seul (12 boucles, 360 px), pour le flasher directement.
+
+Installation :
+
+1. Formate une carte microSD en FAT32 et dézippe `lapinoo-sd-card.zip` à sa racine : tu dois obtenir
+   `lapinoo/avatar.tdv`, `lapinoo/extras.tdv`, `lapinoo/snd/…`, `lapinoo/photos/…`.
+2. Mets la carte dans la montre. Au démarrage, le firmware voit que `lapinoo/avatar.tdv` diffère de la flash et le
+   recopie, puis joue. Tu peux aussi flasher `avatar.tdv` toi-même à l'adresse `0x310000` (voir
+   [`firmware/README.md`](firmware/README.md)).
+
+Sans carte, la montre fonctionne avec le seul pack en flash, sans scènes ni sons. Les empreintes sha256 sont dans les
+notes de la release.
 
 ## Secrets
 
@@ -60,4 +79,4 @@ l'ordinateur qui flashe), tous deux exclus par `.gitignore`. Les fichiers `*.exa
 
 ---
 
-Lapinoo © 2027 Ex Cursus SRL.
+Lapinoo © 2027 Ex Cursus SRL. Code sous [licence MIT](LICENSE).
