@@ -80,3 +80,5 @@ l'ordinateur qui flashe), tous deux exclus par `.gitignore`. Les fichiers `*.exa
 ---
 
 Lapinoo © 2027 Ex Cursus SRL. Code sous [licence MIT](LICENSE).
+Les polices de la montre sont tirées de [Fredoka](https://github.com/hafontia/Fredoka-One) (SIL Open Font License 1.1, voir
+[`firmware/main/OFL-Fredoka.txt`](firmware/main/OFL-Fredoka.txt)).

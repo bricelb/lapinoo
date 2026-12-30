@@ -50,6 +50,17 @@ Copie le fichier sur la carte (FAT32) sous `lapinoo/avatar.tdv`. Au démarrage, 
 partition `avatar` et, s'il diffère, le recopie en flash avant de jouer. Le journal série affiche aussi un banc de
 vitesse SD contre flash.
 
+## Polices
+
+`main/font_title.h` (28 px), `font_bubble.h` (19 px) et `font_small.h` (13 px) sont des tables 4 bits produites par
+`../tools/make_font.py` depuis Fredoka SemiBold (SIL OFL 1.1, voir `main/OFL-Fredoka.txt`) :
+
+```bash
+python3 ../tools/make_font.py Fredoka-SemiBold.ttf 19 main/font_bubble.h FONT
+python3 ../tools/make_font.py Fredoka-SemiBold.ttf 13 main/font_small.h FS
+python3 ../tools/make_font.py Fredoka-SemiBold.ttf 28 main/font_title.h FT
+```
+
 ## Carte microSD (FAT32, noms 8.3)
 
 | Fichier | Rôle |
