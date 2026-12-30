@@ -33,10 +33,11 @@ static SemaphoreHandle_t s_ring_mx;
 // Speech from the relay is held until the whole answer has arrived, then played in one go: on a choppy
 // Wi-Fi link the answer comes later but plays smoothly. The hold starts when speech arrives on an empty
 // buffer and ends on audio_speech_release() (the relay's "audio_end"), after HOLD_QUIET_US without new
-// speech, or once HOLD_MAX_SAMPLES are queued: 6 s ahead covers the Wi-Fi stalls seen (2-5 s), and the
-// rest of a long answer keeps coming while it plays (the relay paces it to the room left in the ring).
-#define HOLD_QUIET_US 3000000
-#define HOLD_MAX_SAMPLES (SR * 6)
+// speech (a lost "audio_end"), or once HOLD_MAX_SAMPLES are queued: 10 s ahead covers the Wi-Fi stalls
+// seen (2-8 s), and the rest of a long answer keeps coming while it plays (the relay paces it to the room
+// left in the ring). A stall is not the end of an answer: the quiet fallback waits long enough for that.
+#define HOLD_QUIET_US 8000000
+#define HOLD_MAX_SAMPLES (SR * 10)
 static volatile bool s_hold;
 static volatile int64_t s_speech_t;   // last speech write
 static volatile uint32_t s_hold_from, s_speech_end;   // ring position where the held speech starts / ends

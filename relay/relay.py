@@ -181,7 +181,11 @@ class Session:
         self.end_task = None        # sends "audio_end" once the answer's audio has all been forwarded
         self.answer_done = False    # agent_response (the full text) has arrived for the current answer
         self.answer_audio = False   # audio forwarded since the last "audio_end"
-        self.end_quiet_s = float(env("AUDIO_END_QUIET_S", "1.0"))
+        self.end_quiet_s = float(env("AUDIO_END_QUIET_S", "2.0"))
+        self.asked = False          # Lapinou's last words were a question, not answered yet
+        self.reprompted = False
+        self.reprompt_s = float(env("REPROMPT_S", "15"))
+        self.last_rx = 0.0          # last message of any kind from the watch
         self.uplink_buf = bytearray()
         self.preroll = bytearray()  # last PREROLL_MS of watch audio while idle
         self.loud = 0               # consecutive loud 20 ms frames while idle
@@ -265,6 +269,7 @@ class Session:
     # ---- watch -> relay ----
     async def uplink(self):
         async for msg in self.dev:
+            self.last_rx = time.monotonic()
             if msg.type == aiohttp.WSMsgType.BINARY:
                 await self.on_audio(adpcm_decode(msg.data) if self.codec == "adpcm" else msg.data)
             elif msg.type == aiohttp.WSMsgType.TEXT:
@@ -292,6 +297,8 @@ class Session:
                     continue
                 if t == "buf":
                     self.watch_buf_ms, self.sent_since_buf_ms = int(m.get("ms") or 0), 0
+                    if self.watch_buf_ms > 0:   # still playing (or holding): silence counts from the watch's real end
+                        self.last_activity = time.monotonic()
                     continue
                 if t == "stop_speaking":   # BOOT pressed while Lapinou talks
                     log.info("the user stopped the answer")
@@ -528,6 +535,7 @@ class Session:
             follow_language(text)
             self.muted = False
             self.answer_done = False   # a new turn
+            self.asked = self.reprompted = False
             if self.log_text:
                 log.info("user: %s", text)
             await self.dev.send_json({"type": "user_text", "text": text})
@@ -540,6 +548,8 @@ class Session:
             await self.dev.send_json({"type": "agent_text", "text": text})
             self.answer_done = True
             self.arm_audio_end()
+            if text.strip():   # after our own reprompt, reprompted stays set: only one per question
+                self.asked = text.strip().endswith("?")
         elif t == "client_tool_call":
             # the watch runs the tools (volume, sleep, time, timers, alarms) and answers with tool_result
             c = m.get("client_tool_call", {})
@@ -580,6 +590,19 @@ class Session:
             if self.el is not None:
                 # audio arrives faster than real time: count silence from the end of playback
                 quiet = now - max(self.last_activity, self.play_end)
+                # only when the link is known to work: a message the watch sent well into the silence has come
+                # (it would have come after the user's sentence, if they had spoken), not during a Wi-Fi stall
+                heard_since = self.last_rx - max(self.last_activity, self.play_end)
+                if self.asked and not self.reprompted and self.state != "thinking" and quiet > self.reprompt_s \
+                        and heard_since > 8 and not self.sentence:
+                    # a question (a quiz, "tu veux la suite ?") got no answer: ask again once, briefly
+                    self.reprompted = True
+                    self.last_activity = now
+                    log.info("no answer to the question: asking again")
+                    await self.el.send_json({"type": "user_message", "text":
+                        "[Système] Aucune réponse entendue. Repose ta dernière question en une phrase courte, "
+                        "sans rien ajouter d'autre."})
+                    continue
                 limit = 60 if self.state == "thinking" else self.idle_s
                 if quiet > limit:
                     await self.close_conversation(f"{self.idle_s:.0f} s of silence")
