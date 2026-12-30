@@ -41,6 +41,7 @@ static volatile uint32_t s_hold_max = SR * 10;   // lead queued before a long an
 void audio_set_hold_lead_s(int s) { s_hold_max = SR * s; }
 #define HOLD_MAX_SAMPLES s_hold_max
 static volatile bool s_hold;
+static int64_t s_hold_t;   // when the hold started
 static volatile int64_t s_speech_t;   // last speech write
 static volatile uint32_t s_hold_from, s_speech_end;   // ring position where the held speech starts / ends
 
@@ -97,7 +98,7 @@ int audio_speech_write(const void *pcm, int bytes)
 {
     xSemaphoreTake(s_ring_mx, portMAX_DELAY);
     if (!s_hold && (int32_t)(s_speech_end - s_rd) <= 0) {   // no speech left to play: a new answer starts
-        s_hold = true; s_hold_from = s_wr;
+        s_hold = true; s_hold_from = s_wr; s_hold_t = esp_timer_get_time();
         ESP_LOGI(TAG, "speech: holding until the answer is complete");
     }
     s_speech_t = esp_timer_get_time();
@@ -116,6 +117,7 @@ void audio_speech_release(void)
 }
 
 bool audio_speech_held(void) { return s_hold; }
+int audio_speech_held_ms(void) { return s_hold ? (int)((esp_timer_get_time() - s_hold_t) / 1000) : 0; }
 
 // when the speaker last sent out voice that can be heard (not the silence between sentences): the mouth
 // follows this, not the buffer, which fills seconds before the voice is heard

@@ -511,6 +511,8 @@ static int wanted_cat(void)
 static int s_cur_cat = -1;
 
 // returns false when the loop was cut short because the conversation moved on
+static bool s_cut_on_voice;      // the loop playing gives way as soon as the voice is heard
+static int64_t s_cut_after;       // (voice heard after this time)
 static bool play(const tdv_loop_t *L, bool rect_mode)
 {
     acc_t a_dec = {0}, a_copy = {0}, a_push = {0}, a_total = {0};
@@ -530,7 +532,8 @@ static bool play(const tdv_loop_t *L, bool rect_mode)
         slot_t *s = &s_slot[sl];
         // cut to the new state unless we are about to land on the neutral pose anyway
         // (a quiz reaction cuts too: it plays when the answer is heard, not at the end of the thinking loop)
-        if (s_cur_cat >= 0 && f > 0 && ((nfr - f > 10 && wanted_cat() != s_cur_cat) || ui_tap_pending() || g_bravo || g_rate || (g_sleep_req && audio_play_buffered_ms() == 0))) { nfr = f; break; }
+        if (s_cut_on_voice && f > 0 && audio_voice_out_us() > s_cut_after) { nfr = f; break; }   // an early mime gives way to the voice
+        if (s_cur_cat >= 0 && f > 0 && ((nfr - f > 10 && wanted_cat() != s_cur_cat) || ui_tap_pending() || g_bravo || g_rate || (g_show_early && g_show[0] && audio_speech_held_ms() > 400) || (g_sleep_req && audio_play_buffered_ms() == 0))) { nfr = f; break; }
         int64_t now = esp_timer_get_time();
         if (now < next) {
             int64_t wait_ms = (next - now + 999) / 1000;
@@ -993,6 +996,7 @@ void app_main(void)
                 // leaving a card scene for the office: its "sortie" transition ends on the office pose
                 const pack_t *old = scene_pack(s_cats);
                 int out = want == &s_flash_cats && old != &s_flash_pack ? find_loop("sortie") : -1;
+                s_cut_on_voice = true; s_cut_after = esp_timer_get_time();   // a transition gives way to his voice
                 bool landed = out >= 0 && play(&s_loops[out], true);
                 use_pack(scene_pack(want));
                 s_cats = want;
@@ -1003,12 +1007,26 @@ void app_main(void)
                 if (in2 >= 0 && esp_random() % 3 == 0) in = in2;
                 if (in >= 0) landed = play(&s_loops[in], true);
                 else if (want != &s_flash_cats) landed = false;
+                s_cut_on_voice = false;
                 if (!landed) play(&s_loops[s_key], false);
             }
         }
         {   // a show the agent asked for, once its sentence has been spoken
             static int64_t quiet_since, asked, spoke;
             int64_t now = esp_timer_get_time();
+            // the weather: he mimes it while its answer comes in, and gives way to his voice; a mime cut
+            // short (a quick answer) plays again once he has spoken
+            if (g_show[0] && g_show_early && audio_speech_held() && audio_speech_held_ms() > 400) {
+                char nm[12];
+                snprintf(nm, sizeof(nm), "%s", g_show);
+                g_show_early = false;
+                s_cut_on_voice = true; s_cut_after = now;
+                int64_t t0 = now;
+                bool shown = play_show(nm);
+                s_cut_on_voice = false;
+                if (shown && esp_timer_get_time() - t0 > 1500000) { g_show[0] = 0; continue; }
+                if (shown) play(&s_loops[s_key], false);
+            }
             if (!g_show[0]) asked = spoke = 0;
             else if (!asked || audio_speech_held()) asked = now;   // the answer is still coming: its show waits for it
             bool talking = audio_play_buffered_ms() > 0 && !audio_speech_held() && !s_sfx_on;   // the link state may lag on weak Wi-Fi: trust the speaker
@@ -1032,7 +1050,7 @@ void app_main(void)
             if (!g_story_close || audio_play_buffered_ms() > 0) quiet = now;
             else if ((spoke && now - quiet > 2500000) || now - asked > 20000000) { g_story = false; g_story_close = false; }
         }
-        if (g_ringing && !g_sleep && play_show_ex("alarme", false)) continue;   // a timer or alarm rings: the bell
+        if (g_ringing && !g_sleep && audio_play_buffered_ms() == 0 && !audio_answer_open() && play_show_ex("alarme", false)) continue;   // (after his sentence)   // a timer or alarm rings: the bell
         {   // midnight on New Year's Eve: confetti, whatever the hour
             static bool done;
             time_t t = time(NULL);

@@ -273,7 +273,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
         char hello[160];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 1.7\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"boot\":%u,\"rssi\":%d}", (unsigned)boot_id(), ap.rssi);
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 1.8\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"boot\":%u,\"rssi\":%d}", (unsigned)boot_id(), ap.rssi);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;
         s_ws_up = true;
@@ -899,10 +899,15 @@ static void session_task(void *arg)
             int64_t now = esp_timer_get_time();
             bool moved = motion_moved_and_settled();
             if (moved) s_moves++;
-            if (!s_session && !g_ringing && (moved || now - last_roam > 300000000)) {
-                wifi_ap_record_t ap;
-                if (moved || (esp_wifi_sta_get_ap_info(&ap) == ESP_OK && ap.rssi < -75)) roam_check(moved ? "moved" : "weak signal");
+            // a weak access point (a far one picked at start-up, -80 dBm and below) is checked every
+            // minute, the first time 20 s after start-up; a good one every 5 min
+            static bool first = true;
+            wifi_ap_record_t ap;
+            bool weak = esp_wifi_sta_get_ap_info(&ap) == ESP_OK && ap.rssi < -75;
+            if (!s_session && !g_ringing && (moved || (first && now > 20000000) || now - last_roam > (weak ? 60000000 : 300000000))) {
+                if (moved || weak) roam_check(moved ? "moved" : "weak signal");
                 last_roam = now;
+                first = false;
             }
         }
         {   // while an answer is held or playing, tell the relay how much is queued: it paces long answers

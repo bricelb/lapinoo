@@ -71,6 +71,7 @@ def _adpcm_step(pred, index, code):
     return pred, 0 if index < 0 else 88 if index > 88 else index
 
 
+
 class AdpcmEncoder:
     def __init__(self):
         self.pred, self.index = 0, 0
@@ -149,6 +150,9 @@ READ_TOOLS = {"web_search", "get_news", "emails_recents", "lire_email", "lister_
               "chercher_contact", "souvenirs", "mes_capacites"}   # other relay tools (drafts, memory writes...) show as typing
 
 
+CHARS_PER_S = float(env("TTS_CHARS_PER_S", "15"))   # the agent's speaking rate, text characters per second of audio
+
+
 class Session:
     """One watch connection. ElevenLabs conversations are opened on demand and closed when idle,
     because ElevenLabs re-engages a silent user every turn_timeout (30 s at most) and cannot be told
@@ -182,6 +186,12 @@ class Session:
         self.answer_done = False    # agent_response (the full text) has arrived for the current answer
         self.answer_audio = False   # audio forwarded since the last "audio_end"
         self.end_quiet_s = float(env("AUDIO_END_QUIET_S", "2.0"))
+        # the turn's audio against its text: TTS bursts can be more than end_quiet_s apart, and an audio_end
+        # between two bursts made the watch close the answer mid-question and open its mic
+        self.turn_audio = 0.0       # seconds of audio this turn
+        self.turn_chars = 0         # characters of the agent's text this turn
+        self.last_audio_t = 0.0
+        self.end_sent = False
         self.asked = False          # Lapinou's last words were a question, not answered yet
         self.reprompted = False
         self.reprompt_s = float(env("REPROMPT_S", "15"))
@@ -398,6 +408,7 @@ class Session:
                     await self.open_conversation(first_message="I'm listening." if mem_lang() == "en" else env("WAKE_MESSAGE", "Oui, je t'écoute."))
                 elif t == "text" and m.get("text"):
                     log.info("watch text: %s", m["text"][:200])
+                    self.turn_audio, self.turn_chars, self.last_audio_t, self.end_sent = 0.0, 0, 0.0, False   # a new turn
                     follow_language(m["text"])
                     if self.el is None:
                         self.sleeping = False
@@ -530,6 +541,11 @@ class Session:
 
     async def send_audio_end(self):
         await asyncio.sleep(self.end_quiet_s)
+        expected = self.turn_chars / CHARS_PER_S
+        while self.turn_audio < 0.75 * expected and time.monotonic() - self.last_audio_t < 8:
+            await asyncio.sleep(0.25)   # the text says more audio is to come: a slow burst, not the end
+        log.info("answer audio %.1f s for %d chars (%.1f s expected)", self.turn_audio, self.turn_chars, expected)
+        self.end_sent = True
         if self.tail_task and not self.tail_task.done():
             await asyncio.sleep(0.2)
         self.answer_audio = False   # answer_done stays: a later burst of the same answer gets its own audio_end
@@ -578,6 +594,14 @@ class Session:
             pcm = base64.b64decode(m.get("audio_event", {}).get("audio_base_64", ""))
             pcm = resample_pcm16(pcm, self.out_rate, RATE)
             now = time.monotonic()
+            if self.end_sent:
+                log.info("audio after audio_end: %.1f s later, %.1f s of audio so far for %d chars",
+                         now - self.last_audio_t, self.turn_audio, self.turn_chars)
+                self.end_sent = False
+            elif self.last_audio_t and self.turn_audio and now - self.last_audio_t > 1.5:
+                log.info("audio gap %.1f s", now - self.last_audio_t)
+            self.turn_audio += len(pcm) / (RATE * 2)
+            self.last_audio_t = now
             self.last_activity = now
             self.play_end = max(self.play_end, now) + len(pcm) / (RATE * 2)
             await self.set_state("speaking")
@@ -608,6 +632,7 @@ class Session:
             follow_language(text)
             self.muted = False
             self.answer_done = False   # a new turn
+            self.turn_audio, self.turn_chars, self.last_audio_t, self.end_sent = 0.0, 0, 0.0, False
             self.asked = self.reprompted = False
             if self.log_text:
                 log.info("user: %s", text)
@@ -619,6 +644,7 @@ class Session:
             if self.log_text:
                 log.info("agent: %s", text)
             await self.to_watch({"type": "agent_text", "text": text})
+            self.turn_chars += len(text.strip())
             self.answer_done = True
             self.arm_audio_end()
             if text.strip():   # after our own reprompt, reprompted stays set: only one per question

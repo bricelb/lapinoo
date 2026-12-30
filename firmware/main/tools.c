@@ -32,6 +32,7 @@ volatile bool g_game, g_bravo, g_story, g_rate, g_story_close;
 volatile int64_t g_settings_t;
 volatile int64_t g_zoe_t;
 char g_show[12];
+volatile bool g_show_early;   // the show may play while its answer comes in (the weather)
 char g_ring_text[160];        // what the agent should announce when an alarm rings
 volatile bool g_ring_pending;
 volatile bool g_ringing, g_ring_ack;
@@ -114,7 +115,8 @@ bool tools_run(const char *name, cJSON *p, char *res, size_t n)
         for (; *v && k < sizeof(g_show) - 1; v++)
             if (*v >= 'a' && *v <= 'z') g_show[k++] = *v;
         g_show[k] = 0;
-        snprintf(res, n, "Lapinou mimera le temps (%s) juste après ta phrase", g_show);
+        g_show_early = true;
+        snprintf(res, n, "Lapinou mime le temps (%s) pendant que tu donnes la météo : dis-la maintenant, en une ou deux phrases", g_show);
         return true;
     }
     if (!strcmp(name, "spectacle")) {
@@ -132,9 +134,11 @@ bool tools_run(const char *name, cJSON *p, char *res, size_t n)
         snprintf(res, n, "Lapinou secoue son hochet de joie");
         return true;
     }
-    g_activity = ACTIVITY_ACT;   // a watch setting: the rabbit works its levers and knobs
-    g_activity_t = esp_timer_get_time();
-    if (strcmp(name, "go_to_sleep")) g_settings_t = g_activity_t;
+    if (strcmp(name, "get_time")) {   // a watch setting: the rabbit works its levers and knobs
+        g_activity = ACTIVITY_ACT;    // (not for the time: the agent often looks it up for a date, the weather...)
+        g_activity_t = esp_timer_get_time();
+        if (strcmp(name, "go_to_sleep")) g_settings_t = g_activity_t;
+    }
     if (!strcmp(name, "set_volume")) {
         const char *lv = str_param(p, "level");
         int idx = -1;
