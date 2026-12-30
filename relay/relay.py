@@ -186,6 +186,10 @@ class Session:
         self.reprompted = False
         self.reprompt_s = float(env("REPROMPT_S", "15"))
         self.last_rx = 0.0          # last message of any kind from the watch
+        self.resume_ok = False      # the watch says goodbye ("bye") when it closes on purpose (hello "resume")
+        self.bye = False
+        self.parked_at = None       # the link dropped: kept RESUME_S for the watch to come back (handle_ws)
+        self.held = []              # messages for the watch while it was away
         self.uplink_buf = bytearray()
         self.preroll = bytearray()  # last PREROLL_MS of watch audio while idle
         self.loud = 0               # consecutive loud 20 ms frames while idle
@@ -202,10 +206,22 @@ class Session:
         self.preroll_bytes = int(env("PREROLL_MS", "1200")) * RATE * 2 // 1000
         self.log_text = env("LOG_TEXT", "1") == "1"
 
+    async def to_watch(self, obj):
+        """a message to the watch; while it is away (parked, see handle_ws) tool calls and texts wait for it"""
+        if self.dev.closed:
+            if self.parked_at and obj.get("type") not in ("state", "ready", "interrupt"):
+                self.held.append(obj)
+            return
+        try:
+            await self.dev.send_json(obj)
+        except Exception:  # noqa: BLE001 - the link just dropped: same as closed
+            if self.parked_at is not None and obj.get("type") not in ("state", "ready", "interrupt"):
+                self.held.append(obj)
+
     async def set_state(self, v):
         if self.state != v and not self.dev.closed:
             self.state = v
-            await self.dev.send_json({"type": "state", "value": v})
+            await self.to_watch({"type": "state", "value": v})
 
     # ---- ElevenLabs conversation lifecycle ----
     async def open_conversation(self, first_message=None, preroll=b""):
@@ -217,7 +233,7 @@ class Session:
             self.el = await self.http.ws_connect(url, heartbeat=20, max_msg_size=8 << 20)
         except Exception as e:  # noqa: BLE001
             log.error("ElevenLabs connect failed: %s", e)
-            await self.dev.send_json({"type": "error", "message": "agent_unreachable"})
+            await self.to_watch({"type": "error", "message": "agent_unreachable"})
             self.el = None
             return
         finally:
@@ -250,6 +266,34 @@ class Session:
                     await el.send_json({"type": "contextual_update", "text": text})
                     log.info("context sent (%d chars)", len(text))
             asyncio.create_task(_ctx())
+
+    async def resume(self, dev):
+        gone = time.monotonic() - (self.parked_at or time.monotonic())
+        cut = self.play_end > self.parked_at - 0.5 if self.parked_at else False   # it was talking when the link dropped
+        self.dev, self.parked_at = dev, None
+        self.state, self.watch_buf_ms, self.sent_since_buf_ms = None, None, 0
+        self.codec = None   # speech waits for the new hello
+        self.bye = False
+        log.info("watch back after %.0f s: same conversation%s", gone, " (its answer was cut)" if cut else "")
+        await self.to_watch({"type": "ready"})
+        held, self.held = self.held, []
+        for m in held:
+            await self.to_watch(m)
+        if cut:   # the watch emptied its speaker when the link dropped: the rest would make no sense alone
+            self.drop_speech()
+            if self.end_task:
+                self.end_task.cancel()
+            self.answer_done = self.answer_audio = False
+            self.play_end = 0.0
+            await self.set_state("thinking")
+            await self.el.send_json({"type": "user_message", "text":
+                f"[Système] La liaison avec la montre a coupé pendant {gone:.0f} s, pendant que tu parlais : "
+                "ta dernière réponse n'a pas été entendue jusqu'au bout. Redis-la en bref (si c'était une "
+                "question, repose-la), sans parler de la coupure."})
+        else:
+            await self.set_state("speaking" if self.outq else "listening")
+            self.out_event.set()
+        self.last_activity = time.monotonic()
 
     async def close_conversation(self, why):
         el, self.el = self.el, None
@@ -296,6 +340,9 @@ class Session:
                         await self.open_conversation(first_message="")
                     await self.send_sentence()
                     continue
+                if t == "bye":   # the watch closes the conversation on purpose: nothing to resume
+                    self.bye = True
+                    continue
                 if t == "sentence_cancel":
                     self.sentence.clear()
                     continue
@@ -321,6 +368,7 @@ class Session:
                     log.info("hello: %s", {k: v for k, v in m.items() if k != "type"})
                     self.codec = "adpcm" if m.get("codec") == "adpcm" else "pcm"
                     self.pieces = m.get("sentence") == "pieces"
+                    self.resume_ok = bool(m.get("resume"))
                     await self.push_pending()
                 elif t == "tool_result" and self.el is not None:
                     await self.el.send_json({"type": "client_tool_result", "tool_call_id": m.get("id"),
@@ -506,7 +554,7 @@ class Session:
                 log.warning("agent formats in=%s out=%s: run setup_agent.py to set pcm_16000",
                             in_fmt, meta.get("agent_output_audio_format"))
             log.info("conversation %s started", meta.get("conversation_id"))
-            await self.dev.send_json({"type": "ready", "conversation_id": meta.get("conversation_id")})
+            await self.to_watch({"type": "ready", "conversation_id": meta.get("conversation_id")})
             await self.set_state("listening")
         elif t == "audio" and self.muted:
             return
@@ -536,7 +584,7 @@ class Session:
             self.drop_speech()
             self.last_activity = time.monotonic()
             self.play_end = 0.0
-            await self.dev.send_json({"type": "interrupt"})
+            await self.to_watch({"type": "interrupt"})
             self.state = None
             await self.set_state("listening")
         elif t == "user_transcript":
@@ -549,14 +597,14 @@ class Session:
             self.asked = self.reprompted = False
             if self.log_text:
                 log.info("user: %s", text)
-            await self.dev.send_json({"type": "user_text", "text": text})
+            await self.to_watch({"type": "user_text", "text": text})
             await self.set_state("thinking")
         elif t == "agent_response":
             text = m.get("agent_response_event", {}).get("agent_response", "")
             self.last_activity = time.monotonic()
             if self.log_text:
                 log.info("agent: %s", text)
-            await self.dev.send_json({"type": "agent_text", "text": text})
+            await self.to_watch({"type": "agent_text", "text": text})
             self.answer_done = True
             self.arm_audio_end()
             if text.strip():   # after our own reprompt, reprompted stays set: only one per question
@@ -569,7 +617,7 @@ class Session:
                 el = self.el
 
                 # the watch shows it: pointing at the laptop screen while reading, typing while acting
-                await self.dev.send_json({"type": "activity", "value": "zoe" if c.get("tool_name") == "zoetrope" else
+                await self.to_watch({"type": "activity", "value": "zoe" if c.get("tool_name") == "zoetrope" else
                                           "read" if c.get("tool_name") in READ_TOOLS else "act"})
 
                 async def _answer(c=c, el=el):
@@ -579,7 +627,7 @@ class Session:
                                             "result": res, "is_error": err})
                 asyncio.create_task(_answer())
             else:
-                await self.dev.send_json({"type": "tool", "id": c.get("tool_call_id"), "name": c.get("tool_name"),
+                await self.to_watch({"type": "tool", "id": c.get("tool_call_id"), "name": c.get("tool_name"),
                                           "params": c.get("parameters") or {}})
         elif t in ("vad_score", "internal_tentative_agent_response", "agent_chat_response_part",
                    "agent_response_correction"):
@@ -630,6 +678,9 @@ def rms(frame: bytes) -> int:
     return int((sum(x * x for x in a) / len(a)) ** 0.5)
 
 
+PARKED = None   # a Session whose watch dropped off without a goodbye, waiting for it (RESUME_S)
+
+
 async def handle_ws(request: web.Request) -> web.WebSocketResponse:
     token = env("DEVICE_TOKEN")
     got = request.headers.get("X-Device-Token", "")
@@ -640,11 +691,18 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
     dev = web.WebSocketResponse(heartbeat=20, max_msg_size=1 << 20)
     await dev.prepare(request)
     log.info("watch connected from %s", request.headers.get("CF-Connecting-IP", request.remote))
-    s = Session(dev, request.app["http"])
-    if env("GREET_ON_CONNECT", "1") == "1":
-        await s.open_conversation()  # the agent's own first message greets the user
+    global PARKED
+    s, PARKED = PARKED, None
+    if s is not None and s.el is not None and not s.el.closed:
+        await s.resume(dev)          # back after a Wi-Fi drop: same conversation, no new greeting
     else:
-        await s.set_state("idle")    # tap to talk: nothing open, nothing billed until {"type":"wake"}
+        if s is not None:
+            await s.close_conversation("watch gone")
+        s = Session(dev, request.app["http"])
+        if env("GREET_ON_CONNECT", "1") == "1":
+            await s.open_conversation()  # the agent's own first message greets the user
+        else:
+            await s.set_state("idle")    # tap to talk: nothing open, nothing billed until {"type":"wake"}
     t0 = time.monotonic()
     tasks = [asyncio.create_task(s.uplink()), asyncio.create_task(s.watchdog()), asyncio.create_task(s.sender())]
     try:
@@ -655,11 +713,30 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
     finally:
         for t in tasks:
             t.cancel()
-        if s.el_task:
-            s.el_task.cancel()
-        await s.close_conversation("watch gone")
-        if not dev.closed:
-            await dev.send_json({"type": "end"})  # do not reconnect after the agent's end_call
+        resume_s = float(env("RESUME_S", "60"))
+        if (s.el is not None and not s.el.closed and s.resume_ok and not s.bye and not s.sleeping
+                and resume_s > 0 and dev.closed):
+            # the link dropped without a goodbye (Wi-Fi): keep the conversation, so a game or a story
+            # goes on when the watch comes back; given up after RESUME_S
+            s.parked_at = time.monotonic()
+            PARKED = s
+            log.info("watch dropped: keeping the conversation %.0f s for it to come back", resume_s)
+
+            async def give_up(sess=s):
+                await asyncio.sleep(resume_s)
+                global PARKED
+                if PARKED is sess:
+                    PARKED = None
+                    if sess.el_task:
+                        sess.el_task.cancel()
+                    await sess.close_conversation("watch gone, not back")
+            asyncio.create_task(give_up())
+        else:
+            if s.el_task:
+                s.el_task.cancel()
+            await s.close_conversation("watch gone")
+            if not dev.closed:
+                await dev.send_json({"type": "end"})  # do not reconnect after the agent's end_call
         await dev.close()
         log.info("watch session closed after %.0f s", time.monotonic() - t0)
     return dev

@@ -259,8 +259,8 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         ESP_LOGI(TAG, "relay connected (TCP_NODELAY on %d socket%s)", nd, nd == 1 ? "" : "s");
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
-        char hello[128];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 1.0\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"rssi\":%d}", ap.rssi);
+        char hello[160];
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 1.0\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"rssi\":%d}", ap.rssi);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;
         s_ws_up = true;
@@ -771,6 +771,8 @@ static void session_close(const char *why)
     s_session = false;
     s_ws_up = false;
     ESP_LOGI(TAG, "session: close (%s)", why);
+    // a goodbye, so the relay closes the conversation now instead of keeping it for a Wi-Fi drop
+    if (esp_websocket_client_is_connected(s_ws)) esp_websocket_client_send_text(s_ws, "{\"type\":\"bye\"}", 14, pdMS_TO_TICKS(500));
     esp_websocket_client_stop(s_ws);
     audio_play_flush();
     xQueueReset(s_up);   // voice not sent yet belongs to this conversation
