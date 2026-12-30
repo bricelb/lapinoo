@@ -414,7 +414,8 @@ static void sfx_task(void *arg)
         if (!f) { s_sfx_on = false; s_sfx_force = false; continue; }
         ESP_LOGI(TAG, "sound: %s", s_sfx_name);
         size_t n;
-        #define SFX_QUIET() (!s_sfx_force && net_session_active())
+        // quiet in a conversation unless the agent asked for it; and always once the voice plays
+        #define SFX_QUIET() ((!s_sfx_force && net_session_active()) || (audio_play_buffered_ms() > 0 && !audio_speech_held()))
         while (!s_sfx_stop && !SFX_QUIET() && !g_sleep && (n = fread(buf, 2, 1600, f)) > 0) {
             while (audio_sfx_buffered_ms() > 400 && !s_sfx_stop && !SFX_QUIET()) vTaskDelay(pdMS_TO_TICKS(20));
             audio_sfx_write(buf, n * 2);   // its own ring: the speech is never touched
@@ -1026,6 +1027,15 @@ void app_main(void)
             }
         }
         int c = wanted_cat();
+        {   // a game turn being worked out: a soft thinking tune once, instead of silence (the mic is off
+            // while an answer is held; it plays under the voice and fades as soon as the voice starts)
+            static int64_t since;
+            static bool played;
+            int64_t now = esp_timer_get_time();
+            if (c != CAT_THINK || !g_game) { since = 0; played = false; }
+            else if (!since) since = now;
+            else if (!played && now - since > 1200000 && !s_sfx_on && !g_bravo && !g_rate) { played = true; sfx_play_ex("reflech", true); }
+        }
         {   // now and then at rest, a little surprise from the card
             // on USB-C: every 1 to 3 min, for ever; on battery: one or two in the 3 min before sleeping
             static int64_t next_surprise, seen_act;
@@ -1053,6 +1063,10 @@ void app_main(void)
         }
         s_cur_cat = c;
         int li = s_cats->loop_of[c][turn % s_cats->nloop_of[c]];
+        if (g_bravo || g_rate) {   // a quiz answer: its little sound starts with the animation
+            sfx_stop();
+            sfx_play_ex(g_bravo ? "bravo" : "rate", true);
+        }
         if (g_bravo) {
             g_bravo = false;
             int b = s_cats->bravo2 >= 0 && esp_random() % 2 ? s_cats->bravo2 : s_cats->bravo;

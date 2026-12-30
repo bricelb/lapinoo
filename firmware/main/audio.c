@@ -57,8 +57,8 @@ int audio_play_write(const void *pcm, int bytes)
 }
 
 // Card sounds, cues and the alarm tune have their own small ring, mixed over the speech: stopping a sound
-// never touches the speech, and a held answer never holds a sound. An answer only starts once the sound
-// in front of it has finished, so the two do not talk over each other.
+// never touches the speech, and a held answer never holds a sound. A sound
+// it plays over fades out in 240 ms once the voice starts, so the voice never waits for a sound.
 #define FX_SAMPLES (SR * 2)
 static int16_t *s_fx;
 static volatile uint32_t s_fx_rd, s_fx_wr;
@@ -170,7 +170,6 @@ static void spk_task(void *arg)
         }
         if (s_hold) avail = s_hold_from - s_rd;   // play what came before (the opening cue), keep the speech
         uint32_t fx_avail = s_fx_wr - s_fx_rd;
-        if (!playing && fx_avail > 0) avail = 0;   // a sound is playing: the answer waits for its end
         if (!playing && (avail >= PREBUFFER_SAMPLES || (avail > 0 && esp_timer_get_time() - idle_since > 400000))) {
             playing = true; fade_in = FADE;
         }
@@ -181,11 +180,15 @@ static void spk_task(void *arg)
             if (n < FRAME_SAMPLES) { if (n) s_underruns++; stop = true; }
         }
         int nf = fx_avail < FRAME_SAMPLES ? fx_avail : FRAME_SAMPLES;
+        static int fx_g = 256;   // the sound's gain: fades out under the voice
+        int g0 = fx_g;
+        if (n > 0 && nf > 0) fx_g = fx_g > 21 ? fx_g - 21 : 0;
+        else if (nf == 0) fx_g = 256;
         for (int i = 0; i < FRAME_SAMPLES; i++) {
             int32_t v = i < n ? s_ring[(s_rd + i) % RING_SAMPLES] : 0;
             if (fade_in > 0 && i < n) { v = v * (FADE - fade_in) / FADE; fade_in--; }
             if (stop && i >= n - FADE && i < n) v = v * (n - i) / FADE;
-            if (i < nf) v += s_fx[(s_fx_rd + i) % FX_SAMPLES];
+            if (i < nf) v += s_fx[(s_fx_rd + i) % FX_SAMPLES] * (g0 + (fx_g - g0) * i / FRAME_SAMPLES) / 256;
             if (v >= 32000 || v <= -32000) s_clip++;
             // -3 dB, then a soft knee above ~60% so peaks round off instead of clipping the small speaker
             v = v * 7 / 10;
@@ -198,6 +201,7 @@ static void spk_task(void *arg)
         }
         s_rd += n;
         s_fx_rd += nf;
+        if (fx_g == 0) s_fx_rd = s_fx_wr;   // faded out under the voice: drop the rest
         if (stop || !playing) { playing = false; if (avail == 0 || stop) idle_since = esp_timer_get_time(); }
         xSemaphoreGive(s_ring_mx);
         int64_t now = esp_timer_get_time();
