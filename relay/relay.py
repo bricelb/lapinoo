@@ -290,6 +290,10 @@ class Session:
                         log.info("low battery warning sent (%d %%)", pct)
                     continue
                 if t == "sentence_end":
+                    if (self.el is None and self.sentence and self.wake_on_speech and not self.sleeping
+                            and not self.opening):   # idle: a sentence opens the conversation, then goes to it
+                        log.info("sentence heard while idle, opening a conversation")
+                        await self.open_conversation(first_message="")
                     await self.send_sentence()
                     continue
                 if t == "sentence_cancel":
@@ -342,6 +346,11 @@ class Session:
                 break
 
     async def on_audio(self, data):
+        if self.el is None and self.codec == "adpcm":
+            # idle, recorded sentences: kept until "sentence_end" (wake on speech), otherwise dropped
+            if self.wake_on_speech and not self.sleeping and self.pieces and len(self.sentence) < 15 * RATE:
+                self.sentence += data
+            return
         if self.el is not None and self.codec == "adpcm":
             # a piece of the sentence the watch is recording: kept until "sentence_end"
             # (a 0.4 watch sends the whole sentence in one message, without the end marker)
@@ -502,6 +511,8 @@ class Session:
         elif t == "audio" and self.muted:
             return
         elif t == "audio":
+            if self.end_task:   # more audio: the answer is not complete; rearmed once it is queued
+                self.end_task.cancel()
             pcm = base64.b64decode(m.get("audio_event", {}).get("audio_base_64", ""))
             pcm = resample_pcm16(pcm, self.out_rate, RATE)
             now = time.monotonic()
