@@ -6,10 +6,13 @@ Cloudflare Access checks the service token (CF-Access-Client-Id/Secret) at the e
 requires the X-Device-Token header to match DEVICE_TOKEN, so the API key never leaves the NAS.
 
 Watch <-> relay protocol (WebSocket /ws):
-  binary frames  : PCM16 little-endian, 16 kHz mono, 20 ms (640 B), both directions
+  binary frames  : 16 kHz mono speech. A watch whose hello says "codec":"adpcm" sends IMA ADPCM blocks
+                   (see AdpcmEncoder) both ways and sends one whole recorded sentence per message; otherwise
+                   PCM16 little-endian, 20 ms (640 B) frames streamed both ways
   text frames    : JSON
     relay -> watch {"type":"state","value":"listening"|"thinking"|"speaking"|"idle"|"sleeping"}
                    {"type":"interrupt"}                 # flush playback buffer now
+                   {"type":"audio_end"}                 # the answer's audio is complete: play it
                    {"type":"user_text","text":...} / {"type":"agent_text","text":...}
                    {"type":"ready","conversation_id":...} / {"type":"error","message":...}
                    {"type":"tool","id":...,"name":...,"params":{...}}  # ElevenLabs client tool, run by the watch
@@ -28,7 +31,9 @@ import json
 import logging
 import os
 import secrets
+import struct
 import time
+from array import array
 
 import aiohttp
 from aiohttp import web
@@ -39,6 +44,66 @@ FRAME_BYTES = 640  # 20 ms at 16 kHz mono PCM16
 
 log = logging.getLogger("relay")
 
+
+
+# ---- IMA ADPCM, 4 bits per sample: speech goes over the watch's Wi-Fi 4x smaller than PCM16 ----
+# Same block format as firmware/main/adpcm.c: a 4-byte header (int16 LE predictor, uint8 step index,
+# uint8 0) then 2 samples per byte, low nibble first. Each block decodes on its own.
+ADPCM_STEP = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97,
+    107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+    876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871,
+    5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623,
+    27086, 29794, 32767]
+ADPCM_IDX = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8]
+
+
+def _adpcm_step(pred, index, code):
+    step = ADPCM_STEP[index]
+    diff = step >> 3
+    if code & 4: diff += step
+    if code & 2: diff += step >> 1
+    if code & 1: diff += step >> 2
+    pred = pred - diff if code & 8 else pred + diff
+    pred = 32767 if pred > 32767 else -32768 if pred < -32768 else pred
+    index += ADPCM_IDX[code]
+    return pred, 0 if index < 0 else 88 if index > 88 else index
+
+
+class AdpcmEncoder:
+    def __init__(self):
+        self.pred, self.index = 0, 0
+
+    def encode(self, pcm: bytes) -> bytes:
+        """PCM16 LE (whole sample pairs) -> one block"""
+        s = array("h"); s.frombytes(pcm[: len(pcm) // 4 * 4])
+        out = bytearray(struct.pack("<hBB", self.pred, self.index, 0))
+        pred, index, lo = self.pred, self.index, None
+        for v in s:
+            step = ADPCM_STEP[index]; diff = v - pred; code = 0
+            if diff < 0: code = 8; diff = -diff
+            if diff >= step: code |= 4; diff -= step
+            step >>= 1
+            if diff >= step: code |= 2; diff -= step
+            step >>= 1
+            if diff >= step: code |= 1
+            pred, index = _adpcm_step(pred, index, code)
+            if lo is None: lo = code
+            else: out.append(lo | (code << 4)); lo = None
+        self.pred, self.index = pred, index
+        return bytes(out)
+
+
+def adpcm_decode(block: bytes) -> bytes:
+    """one block -> PCM16 LE"""
+    if len(block) < 4:
+        return b""
+    pred, index, _ = struct.unpack_from("<hBB", block)
+    index, out = min(index, 88), array("h")
+    for b in block[4:]:
+        pred, index = _adpcm_step(pred, index, b & 15); out.append(pred)
+        pred, index = _adpcm_step(pred, index, b >> 4); out.append(pred)
+    return out.tobytes()
 
 
 def env(name, default=""):
@@ -101,6 +166,13 @@ class Session:
         self.out_rate = RATE
         self.pending = bytearray()
         self.tail_task = None
+        self.last_sentence = 0.0
+        self.codec = None           # "adpcm" or "pcm", from the watch's hello; speech waits until it is known
+        self.enc = AdpcmEncoder()
+        self.end_task = None        # sends "audio_end" once the answer's audio has all been forwarded
+        self.answer_done = False    # agent_response (the full text) has arrived for the current answer
+        self.answer_audio = False   # audio forwarded since the last "audio_end"
+        self.end_quiet_s = float(env("AUDIO_END_QUIET_S", "1.8"))
         self.uplink_buf = bytearray()
         self.preroll = bytearray()  # last PREROLL_MS of watch audio while idle
         self.loud = 0               # consecutive loud 20 ms frames while idle
@@ -155,6 +227,7 @@ class Session:
             await self.el.send_json({"user_audio_chunk": base64.b64encode(preroll).decode()})
         self.last_activity = time.monotonic()
         self.el_task = asyncio.create_task(self.downlink(self.el))
+        asyncio.create_task(self.feed_silence(self.el))
         if ctx is not None:
             el = self.el
 
@@ -184,7 +257,7 @@ class Session:
     async def uplink(self):
         async for msg in self.dev:
             if msg.type == aiohttp.WSMsgType.BINARY:
-                await self.on_audio(msg.data)
+                await self.on_audio(adpcm_decode(msg.data) if self.codec == "adpcm" else msg.data)
             elif msg.type == aiohttp.WSMsgType.TEXT:
                 try:
                     m = json.loads(msg.data)
@@ -204,6 +277,8 @@ class Session:
                     continue
                 if t == "hello":
                     log.info("hello: %s", {k: v for k, v in m.items() if k != "type"})
+                    self.codec = "adpcm" if m.get("codec") == "adpcm" else "pcm"
+                    await self.push_pending()
                 elif t == "tool_result" and self.el is not None:
                     await self.el.send_json({"type": "client_tool_result", "tool_call_id": m.get("id"),
                                              "result": str(m.get("result", "")), "is_error": bool(m.get("is_error"))})
@@ -228,6 +303,14 @@ class Session:
                 break
 
     async def on_audio(self, data):
+        if self.el is not None and self.codec == "adpcm":
+            # a whole sentence recorded by the watch (it sends nothing in between): pass it on at once,
+            # in chunks, so the agent hears it unbroken even if the Wi-Fi made it late
+            self.last_activity = self.last_sentence = time.monotonic()
+            log.info("sentence from the watch: %.1f s", len(data) / (RATE * 2))
+            for i in range(0, len(data), self.chunk_bytes * 3):
+                await self.el.send_json({"user_audio_chunk": base64.b64encode(data[i:i + self.chunk_bytes * 3]).decode()})
+            return
         if self.el is not None:
             if rms(data[:FRAME_BYTES]) >= self.wake_rms:  # the user is talking: not idle
                 self.last_activity = time.monotonic()
@@ -250,12 +333,57 @@ class Session:
             self.preroll.clear(); self.loud = 0
             await self.open_conversation(first_message="", preroll=pre)
 
+    async def feed_silence(self, el):
+        """A sentence-mode watch sends only what it heard: between sentences the agent gets silence in
+        real time, as from a live microphone, so its turn-taking and timeouts behave as usual."""
+        chunk = bytes(RATE * 2 // 10)   # 100 ms
+        while self.el is el:
+            await asyncio.sleep(0.1)
+            if self.codec == "adpcm" and self.el is el and time.monotonic() - self.last_sentence > 0.1:
+                try:
+                    await el.send_json({"user_audio_chunk": base64.b64encode(chunk).decode()})
+                except Exception:  # noqa: BLE001 - the conversation is closing
+                    return
+
     # ---- ElevenLabs -> watch ----
+    async def send_speech(self, pcm: bytes):
+        await self.dev.send_bytes(self.enc.encode(pcm) if self.codec == "adpcm" else pcm)
+
+    async def push_pending(self):
+        """send the whole 20 ms frames waiting in pending (several per message with ADPCM)"""
+        if self.codec is None:
+            return   # no hello yet: the watch's format is unknown
+        per = 12 if self.codec == "adpcm" else 1   # 240 ms -> 1924 bytes
+        while len(self.pending) >= FRAME_BYTES and not self.dev.closed:
+            n = min(len(self.pending) // FRAME_BYTES, per) * FRAME_BYTES
+            await self.send_speech(bytes(self.pending[:n]))
+            del self.pending[:n]
+
     async def flush_tail(self):
         await asyncio.sleep(0.15)
+        if self.codec is None:
+            return
+        await self.push_pending()
         if self.pending and not self.dev.closed:
-            await self.dev.send_bytes(bytes(self.pending) + bytes(FRAME_BYTES - len(self.pending)))
+            await self.send_speech(bytes(self.pending) + bytes(FRAME_BYTES - len(self.pending)))
             self.pending.clear()
+
+    def arm_audio_end(self):
+        """The watch holds the answer's speech and plays it in one go when told the answer is complete.
+        ElevenLabs sends no 'audio done' event: the answer is complete once its text has arrived and no
+        audio has come for end_quiet_s (its TTS sends ~10 s of audio per burst, with gaps up to ~1.5 s)."""
+        if self.end_task:
+            self.end_task.cancel()
+        if self.answer_done and self.answer_audio:
+            self.end_task = asyncio.create_task(self.send_audio_end())
+
+    async def send_audio_end(self):
+        await asyncio.sleep(self.end_quiet_s)
+        if self.tail_task and not self.tail_task.done():
+            await asyncio.sleep(0.2)
+        self.answer_done = self.answer_audio = False
+        if not self.dev.closed:
+            await self.dev.send_json({"type": "audio_end"})
 
     async def downlink(self, el):
         try:
@@ -298,16 +426,19 @@ class Session:
             self.play_end = max(self.play_end, now) + len(pcm) / (RATE * 2)
             await self.set_state("speaking")
             self.pending.extend(pcm)
-            while len(self.pending) >= FRAME_BYTES:
-                await self.dev.send_bytes(bytes(self.pending[:FRAME_BYTES]))
-                del self.pending[:FRAME_BYTES]
+            await self.push_pending()
             if self.tail_task:
                 self.tail_task.cancel()
             if self.pending:  # flush the partial last frame once audio has been quiet for 150 ms
                 self.tail_task = asyncio.create_task(self.flush_tail())
+            self.answer_audio = True
+            self.arm_audio_end()
         elif t == "interruption":
             if self.tail_task:
                 self.tail_task.cancel()
+            if self.end_task:
+                self.end_task.cancel()
+            self.answer_done = self.answer_audio = False
             self.pending.clear()
             self.last_activity = time.monotonic()
             self.play_end = 0.0
@@ -329,6 +460,8 @@ class Session:
             if self.log_text:
                 log.info("agent: %s", text)
             await self.dev.send_json({"type": "agent_text", "text": text})
+            self.answer_done = True
+            self.arm_audio_end()
         elif t == "client_tool_call":
             # the watch runs the tools (volume, sleep, time, timers, alarms) and answers with tool_result
             c = m.get("client_tool_call", {})

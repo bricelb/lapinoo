@@ -48,7 +48,9 @@ Le chemin est celui de la montre (jeton, relais, agent). Le micro est coupé pen
 ## Protocole montre ⇄ relais (`/ws`)
 
 - En-têtes : `X-Device-Token`, et `CF-Access-Client-Id` / `CF-Access-Client-Secret` derrière Cloudflare Access.
-- Trames binaires : PCM16 LE, 16 kHz mono, 20 ms (640 octets), dans les deux sens.
+- Trames binaires : parole 16 kHz mono. La montre Lapinoo (hello `"codec":"adpcm"`) utilise l'IMA ADPCM, 4 fois plus léger,
+  dans les deux sens, et envoie chaque phrase entière en un seul message. Sinon PCM16 LE en trames de 20 ms (640 octets).
+- Le relais envoie `{"type":"audio_end"}` quand toute la réponse est arrivée : la montre la garde jusque-là, puis la joue d'un trait.
 - Du relais vers la montre (JSON) : `state` (`listening` | `thinking` | `speaking`), `interrupt` (vider le tampon de
   lecture), `user_text`, `agent_text`, `activity` (`read` | `act` | `zoe`), `tool` (outil exécuté par la montre),
   `ready`, `error`.

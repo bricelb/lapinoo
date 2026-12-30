@@ -446,14 +446,14 @@ static int wanted_cat(void)
     if (s_sfx_on && (s_sfx_force || !net_session_active())) return CAT_IDLE;   // a card sound, not speech
     static int64_t heard;   // last time speech was playing: Wi-Fi gaps must not flip the mouth on and off
     int64_t now = esp_timer_get_time();
-    if (audio_play_buffered_ms() > 60) heard = now;
+    if (audio_play_buffered_ms() > 60 && !audio_speech_held()) heard = now;
     if (heard && now - heard < 1500000) return CAT_SPEAK;
     if (g_activity && esp_timer_get_time() - g_activity_t < 8000000 && g_link_state != LINK_LISTENING)
         return g_activity == ACTIVITY_READ ? CAT_READ : CAT_ACT;
     switch (g_link_state) {
     case LINK_LISTENING: return CAT_LISTEN;
     case LINK_THINKING:  return CAT_THINK;
-    case LINK_SPEAKING:  return CAT_SPEAK;
+    case LINK_SPEAKING:  return audio_speech_held() ? CAT_THINK : CAT_SPEAK;   // still receiving the answer
     default:             return CAT_IDLE;
     }
 }
@@ -958,7 +958,7 @@ void app_main(void)
             int64_t now = esp_timer_get_time();
             if (!g_show[0]) asked = spoke = 0;
             else if (!asked) asked = now;
-            bool talking = audio_play_buffered_ms() > 0 && !s_sfx_on;   // the link state may lag on weak Wi-Fi: trust the speaker
+            bool talking = audio_play_buffered_ms() > 0 && !audio_speech_held() && !s_sfx_on;   // the link state may lag on weak Wi-Fi: trust the speaker
             if (asked && talking) spoke = now;
             if (!g_show[0] || talking) quiet_since = now;
             // after the announcement has been spoken (or 5 s without one)

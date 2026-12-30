@@ -25,10 +25,20 @@ static const char *TAG = "audio";
 #define SPK_CH 4   // TX and RX share BCLK/WS: keep the same 4-slot TDM frame on both
 
 static esp_codec_dev_handle_t s_spk, s_mic;
-#define RING_SAMPLES (SR * 30)   // 30 s of speech buffered (the agent streams faster than real time)
+#define RING_SAMPLES (SR * 90)   // 90 s (2.9 MB of PSRAM): a whole answer is received before it is played
 static int16_t *s_ring;
 static volatile uint32_t s_rd, s_wr;   // sample counters, free-running
 static SemaphoreHandle_t s_ring_mx;
+
+// Speech from the relay is held until the whole answer has arrived, then played in one go: on a choppy
+// Wi-Fi link the answer comes later but plays smoothly. The hold starts when speech arrives on an empty
+// buffer and ends on audio_speech_release() (the relay's "audio_end"), after HOLD_QUIET_US without new
+// speech, or once HOLD_MAX_SAMPLES are queued (long stories: that much is enough to cover any stall).
+#define HOLD_QUIET_US 3000000
+#define HOLD_MAX_SAMPLES (SR * 20)
+static volatile bool s_hold;
+static volatile int64_t s_speech_t;   // last speech write
+static volatile uint32_t s_hold_from, s_speech_end;   // ring position where the held speech starts / ends
 
 int audio_play_write(const void *pcm, int bytes)
 {
@@ -44,10 +54,34 @@ int audio_play_write(const void *pcm, int bytes)
     return n * 2;
 }
 
+int audio_speech_write(const void *pcm, int bytes)
+{
+    xSemaphoreTake(s_ring_mx, portMAX_DELAY);
+    if (!s_hold && (int32_t)(s_speech_end - s_rd) <= 0) {   // no speech left to play: a new answer starts
+        s_hold = true; s_hold_from = s_wr;
+        ESP_LOGI(TAG, "speech: holding until the answer is complete");
+    }
+    s_speech_t = esp_timer_get_time();
+    xSemaphoreGive(s_ring_mx);
+    int r = audio_play_write(pcm, bytes);
+    s_speech_end = s_wr;
+    return r;
+}
+
+void audio_speech_release(void)
+{
+    if (s_hold) ESP_LOGI(TAG, "speech: answer complete, playing %d ms", audio_play_buffered_ms());
+    s_hold = false;
+}
+
+bool audio_speech_held(void) { return s_hold; }
+
 void audio_play_flush(void)
 {
     xSemaphoreTake(s_ring_mx, portMAX_DELAY);
     s_rd = s_wr;
+    s_speech_end = s_wr;
+    s_hold = false;
     xSemaphoreGive(s_ring_mx);
 }
 
@@ -94,6 +128,11 @@ static void spk_task(void *arg)
     for (;;) {
         xSemaphoreTake(s_ring_mx, portMAX_DELAY);
         uint32_t avail = s_wr - s_rd;
+        if (s_hold && (s_wr - s_hold_from >= HOLD_MAX_SAMPLES || esp_timer_get_time() - s_speech_t > HOLD_QUIET_US)) {
+            ESP_LOGI(TAG, "speech: playing %d ms (%s)", (int)(avail * 1000 / SR), s_wr - s_hold_from >= HOLD_MAX_SAMPLES ? "long answer" : "no more speech");
+            s_hold = false;
+        }
+        if (s_hold) avail = s_hold_from - s_rd;   // play what came before (the opening cue), keep the speech
         if (!playing && (avail >= PREBUFFER_SAMPLES || (avail > 0 && esp_timer_get_time() - idle_since > 400000))) {
             playing = true; fade_in = FADE;
         }
