@@ -198,7 +198,17 @@ static void send_ring_text(void)
 
 // the language he speaks now, from his last sentence: his recorded phrases are in the same one
 static volatile bool s_lang_en;
-bool net_lang_en(void) { return s_lang_en; }
+bool net_lang_en(void)
+{
+    static bool loaded;
+    if (!loaded) {
+        loaded = true;
+        nvs_handle_t h;
+        uint8_t v;
+        if (nvs_open("ui", NVS_READONLY, &h) == ESP_OK) { if (nvs_get_u8(h, "lang_en", &v) == ESP_OK) s_lang_en = v; nvs_close(h); }
+    }
+    return s_lang_en;
+}
 static bool looks_english(const char *t)
 {
     static const char *const fr[] = {" le ", " la ", " les ", " tu ", " je ", " est ", " pas ", "c'est", " un ", " une ", " et ", "é", "è", "à", "ç", "ê"};
@@ -237,7 +247,14 @@ static void on_json(const char *txt, int len)
     } else if (!strcmp(type, "user_text") || !strcmp(type, "agent_text")) {
         const char *t = cJSON_GetStringValue(cJSON_GetObjectItem(m, "text"));
         ESP_LOGI(TAG, "%s: %s", type[0] == 'u' ? "you" : "agent", t ? t : "");
-        if (t && type[0] == 'a' && strlen(t) > 12) s_lang_en = looks_english(t);
+        if (t && type[0] == 'a' && strlen(t) > 12) {
+            bool en = looks_english(t);
+            if (en != s_lang_en) {   // kept: offline (no Wi-Fi yet), he speaks the language he last spoke
+                s_lang_en = en;
+                nvs_handle_t h;
+                if (nvs_open("ui", NVS_READWRITE, &h) == ESP_OK) { nvs_set_u8(h, "lang_en", en); nvs_commit(h); nvs_close(h); }
+            }
+        }
         if (t && strcmp(t, "...")) s_last_activity = esp_timer_get_time();
     } else if (!strcmp(type, "ready")) {
         ESP_LOGI(TAG, "conversation ready");
@@ -287,7 +304,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
         char hello[160];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 2.0\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"boot\":%u,\"rssi\":%d}", (unsigned)boot_id(), ap.rssi);
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 2.1\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"boot\":%u,\"rssi\":%d}", (unsigned)boot_id(), ap.rssi);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;
         s_ws_up = true;
@@ -656,6 +673,9 @@ static void dns_task(void *arg)
     }
 }
 
+static volatile bool s_portal_say;
+static bool s_test_say;   // USB "portalsay": the setup network as with no Wi-Fi (phrase, then bubble), staying online   // the setup network is open: his "can't connect" phrase comes first
+
 static void portal_open(bool keep_sta)
 {
     if (s_portal) return;
@@ -688,13 +708,23 @@ static void portal_open(bool keep_sta)
         }
         xTaskCreatePinnedToCore(dns_task, "dns", 3072, NULL, 3, NULL, 0);
     }
+    // no Wi-Fi it can join: he says so first ("I can't connect to the Internet..."), then the bubble shows
+    // how to reach his setup network; opened from the settings, the bubble shows at once
+    if (keep_sta && !s_test_say) net_portal_bubble(); else s_portal_say = true;
+    s_test_say = false;
+    ESP_LOGI(TAG, "setup: network %s open, page at http://192.168.4.1", s_ap_name);
+}
+
+void net_portal_bubble(void)
+{
     static char l2[48];
     snprintf(l2, sizeof(l2), "Join Wifi |%s", s_ap_name);
     static const char *lines[3];
     lines[0] = "To connect to your Wifi :"; lines[1] = l2; lines[2] = "Open |http://192.168.4.1";
-    ui_bubble_set(lines, 3);
-    ESP_LOGI(TAG, "setup: network %s open, page at http://192.168.4.1", s_ap_name);
+    s_portal_say = false;
+    if (s_portal) ui_bubble_set(lines, 3);
 }
+bool net_portal_wants_phrase(void) { return s_portal_say; }
 
 static void portal_start(void) { portal_open(false); }
 bool net_portal_active(void) { return s_portal; }
@@ -1030,6 +1060,9 @@ static void console_task(void *arg)
             continue;
         }
         if (n == 6 && !strncmp(line, "portal", 6)) {   // test: open the setup network, staying on the home one
+            portal_open(true);
+        } else if (n == 9 && !strncmp(line, "portalsay", 9)) {
+            s_test_say = true;
             portal_open(true);
         } else if (n > 4 && !strncmp(line, "tap ", 4)) {   // test: a tap at x y
             line[n] = 0;

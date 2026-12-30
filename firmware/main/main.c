@@ -1098,6 +1098,16 @@ void app_main(void)
             else if (!since) since = now;
             else if (!played && now - since > 1200000 && !s_sfx_on && !g_bravo && !g_rate) { played = true; sfx_play_ex("reflech", true); }
         }
+        {   // no Wi-Fi: "Je ne peux pas me connecter à Internet. Tu dois configurer mon Wi-Fi.", then the bubble
+            static int64_t asked;
+            int64_t now = esp_timer_get_time();
+            if (!net_portal_wants_phrase()) asked = 0;
+            else if (!asked) {
+                asked = now;
+                s_next_voice = true;
+                sfx_play_ex(net_lang_en() ? "venet" : "vfnet", true);
+            } else if ((!s_sfx_on && now - asked > 500000) || now - asked > 8000000) net_portal_bubble();
+        }
         {   // his recorded phrases fill the waits: after a quiz reaction, and when an answer is slow to come
             // (the agent searching the web, a slow Wi-Fi): once per wait, and never over his voice
             static int64_t wait_since, said_t;

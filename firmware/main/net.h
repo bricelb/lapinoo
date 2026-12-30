@@ -10,7 +10,9 @@ void net_sleep(void);           // close the conversation and turn Wi-Fi off
 void net_wake(void);            // Wi-Fi back on (strongest access point), open a conversation (the relay greets)
 bool net_session_active(void);
 bool net_user_talking(void);
-bool net_lang_en(void);             // he speaks English now (from his last sentence)        // a sentence of the user is being recorded
+bool net_lang_en(void);
+bool net_portal_wants_phrase(void);  // the setup network just opened: say the "can't connect" phrase
+void net_portal_bubble(void);        // then show how to join it             // he speaks English now (from his last sentence)        // a sentence of the user is being recorded
 int64_t net_sentence_end_us(void);  // when the user's last sentence ended (esp_timer us)
 #include <stdint.h>
 int64_t net_last_activity(void); // esp_timer time of the last speech, button press or conversation end
