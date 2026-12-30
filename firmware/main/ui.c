@@ -361,7 +361,7 @@ static void screen_begin(uint16_t *fb, int stride)
 {
     const uint16_t bg = RGB(34, 27, 24);
     for (int y = 0; y < W; y++) for (int x = 0; x < stride; x++) fb[y * stride + x] = bg;
-    ftext(fb, stride, &F_SM, W / 2, 297, "Lapinoo " FW_VERSION " \x7f 2027 Ex Cursus SRL", 190, 170, 155);
+    ftext(fb, stride, &F_SM, W / 2, 297, "Lapinoo " FW_VERSION, 190, 170, 155);
     ftext(fb, stride, &F_SM, W / 2, 315, "More infos on www.lapinoo.app", 190, 170, 155);
     s_nbtn = 0;
 }
