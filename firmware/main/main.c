@@ -397,6 +397,7 @@ static void map_cats(cats_t *c, const char *const names[NCAT][2])
 }
 
 // ---- little sounds from the card: /sdcard/lapinoo/snd/<name>.pcm, mono PCM16 16 kHz
+static bool s_reacted;            // a quiz reaction (bravo, pout) played this turn
 static volatile bool s_sfx_on;     // a card sound is playing: the speaker buffer is not speech
 static volatile bool s_sfx_stop;
 static volatile bool s_sfx_force;  // asked by the agent: plays even during a conversation
@@ -478,7 +479,8 @@ static void sfx_stop(void)
 
 static int wanted_cat(void)
 {
-    if (s_sfx_on && (s_sfx_force || !net_session_active())) return CAT_IDLE;   // a card sound, not speech
+    // a card sound is not speech (it has its own ring): it never changes the pose. It used to force the
+    // waiting pose, which put the "attente" scene right after a quiz reaction.
     static int64_t heard;   // last time speech was playing: Wi-Fi gaps must not flip the mouth on and off
     int64_t now = esp_timer_get_time();
     if (audio_play_buffered_ms() > 60 && !audio_speech_held()) heard = now;
@@ -1031,6 +1033,7 @@ void app_main(void)
             // while an answer is held; it plays under the voice and fades as soon as the voice starts)
             static int64_t since;
             static bool played;
+            if (s_reacted) { played = true; s_reacted = false; }   // after a bravo or a pout: their sound is enough
             int64_t now = esp_timer_get_time();
             if (c != CAT_THINK || !g_game) { since = 0; played = false; }
             else if (!since) since = now;
@@ -1066,6 +1069,7 @@ void app_main(void)
         if (g_bravo || g_rate) {   // a quiz answer: its little sound starts with the animation
             sfx_stop();
             sfx_play_ex(g_bravo ? "bravo" : "rate", true);
+            s_reacted = true;
         }
         if (g_bravo) {
             g_bravo = false;
