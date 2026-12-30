@@ -260,7 +260,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
         char hello[160];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 1.0\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"rssi\":%d}", ap.rssi);
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 1.1\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"rssi\":%d}", ap.rssi);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;
         s_ws_up = true;
@@ -927,9 +927,10 @@ static void session_task(void *arg)
             session_close("sleep requested");
             continue;
         }
+        // the relay is out of reach (Wi-Fi drop): it keeps the conversation 60 s, so do not close it meanwhile
         if (s_session && audio_play_buffered_ms() == 0 && g_link_state != LINK_THINKING &&
-            esp_timer_get_time() - s_last_activity > SESSION_IDLE_S * 1000000LL)
-            session_close("silence");
+            esp_timer_get_time() - s_last_activity > (SESSION_IDLE_S + (s_ws_up ? 0 : 60)) * 1000000LL)
+            session_close(s_ws_up ? "silence" : "relay out of reach");
     }
 }
 
