@@ -490,7 +490,10 @@ static int wanted_cat(void)
     switch (g_link_state) {
     case LINK_LISTENING: return CAT_LISTEN;
     case LINK_THINKING:  return CAT_THINK;
-    case LINK_SPEAKING:  return audio_speech_held() ? CAT_THINK : CAT_SPEAK;   // still receiving the answer
+    case LINK_SPEAKING:   // still receiving the answer; but no mouth moving without sound: once nothing has
+                          // played for 2 s (a short answer, or the link dropped), he listens
+        if (audio_speech_held()) return CAT_THINK;
+        return heard && now - heard > 2000000 ? CAT_LISTEN : CAT_SPEAK;
     default:             return CAT_IDLE;
     }
 }
@@ -838,8 +841,10 @@ void app_main(void)
     s_cats = &s_flash_cats;
     if (s_key < 0 || find_loop("attente") < 0) { ESP_LOGE(TAG, "pack lacks neutre/attente loops"); return; }
     // scenes on the card, played from there without copying them into flash
-    static const char *const game_names[NCAT][2] = {{"attente", NULL}, {"ecoute", NULL}, {"reflexion", "suspense"},
+    static const char *const game_names[NCAT][2] = {{"attente", "suspense"}, {"ecoute", NULL}, {"reflexion", NULL},
                                                     {"parole1", "parole2"}, {"reflexion", NULL}, {"reflexion", NULL}};
+    // "suspense" (big eyebrows, rattle knocked three times) is a waiting-for-the-answer scene: never while
+    // Lapinou works out or says his own answer
     open_sd_pack("/sdcard/lapinoo/jeu.tdv", "game (rattle)", &s_game_pack, &s_game_cats, game_names);
     // story time with a big book (agent's mode_histoire tool)
     static const char *const story_names[NCAT][2] = {{"attente", NULL}, {"ecoute", NULL}, {"tourne", NULL},
