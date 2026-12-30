@@ -24,6 +24,7 @@ declared on the agent by avatar-fw/tools/agent_tools.py; the watch keeps timers 
 The watch decides what it shows; states from the relay are hints (speaking ends when its buffer drains).
 """
 import asyncio
+import collections
 import re
 import shlex
 import base64
@@ -167,12 +168,20 @@ class Session:
         self.pending = bytearray()
         self.tail_task = None
         self.last_sentence = 0.0
+        self.sentence = bytearray()  # pieces of the sentence the watch is sending
+        self.pieces = False
+        self.outq = collections.deque()   # speech (and audio_end) waiting to go to the watch
+        self.out_event = asyncio.Event()
+        self.watch_buf_ms = None    # last buffer level the watch reported (None: an older watch, no pacing)
+        self.sent_since_buf_ms = 0
+        self.ahead_max_ms = int(env("AHEAD_MAX_S", "60")) * 1000
+        self.muted = False          # the user pressed BOOT: drop the rest of this answer
         self.codec = None           # "adpcm" or "pcm", from the watch's hello; speech waits until it is known
         self.enc = AdpcmEncoder()
         self.end_task = None        # sends "audio_end" once the answer's audio has all been forwarded
         self.answer_done = False    # agent_response (the full text) has arrived for the current answer
         self.answer_audio = False   # audio forwarded since the last "audio_end"
-        self.end_quiet_s = float(env("AUDIO_END_QUIET_S", "1.8"))
+        self.end_quiet_s = float(env("AUDIO_END_QUIET_S", "1.0"))
         self.uplink_buf = bytearray()
         self.preroll = bytearray()  # last PREROLL_MS of watch audio while idle
         self.loud = 0               # consecutive loud 20 ms frames while idle
@@ -275,9 +284,32 @@ class Session:
                             "qu'il faudra bientôt te recharger."})
                         log.info("low battery warning sent (%d %%)", pct)
                     continue
+                if t == "sentence_end":
+                    await self.send_sentence()
+                    continue
+                if t == "sentence_cancel":
+                    self.sentence.clear()
+                    continue
+                if t == "buf":
+                    self.watch_buf_ms, self.sent_since_buf_ms = int(m.get("ms") or 0), 0
+                    continue
+                if t == "stop_speaking":   # BOOT pressed while Lapinou talks
+                    log.info("the user stopped the answer")
+                    self.muted = True
+                    self.drop_speech()
+                    if self.end_task:
+                        self.end_task.cancel()
+                    self.answer_done = self.answer_audio = False
+                    if self.el is not None:
+                        await self.el.send_json({"type": "contextual_update", "text":
+                            "[Système] On a coupé ta réponse avec le bouton : elle n'a pas été entendue jusqu'au bout. "
+                            "Attends ce qu'on va te dire."})
+                    await self.set_state("listening")
+                    continue
                 if t == "hello":
                     log.info("hello: %s", {k: v for k, v in m.items() if k != "type"})
                     self.codec = "adpcm" if m.get("codec") == "adpcm" else "pcm"
+                    self.pieces = m.get("sentence") == "pieces"
                     await self.push_pending()
                 elif t == "tool_result" and self.el is not None:
                     await self.el.send_json({"type": "client_tool_result", "tool_call_id": m.get("id"),
@@ -304,12 +336,12 @@ class Session:
 
     async def on_audio(self, data):
         if self.el is not None and self.codec == "adpcm":
-            # a whole sentence recorded by the watch (it sends nothing in between): pass it on at once,
-            # in chunks, so the agent hears it unbroken even if the Wi-Fi made it late
-            self.last_activity = self.last_sentence = time.monotonic()
-            log.info("sentence from the watch: %.1f s", len(data) / (RATE * 2))
-            for i in range(0, len(data), self.chunk_bytes * 3):
-                await self.el.send_json({"user_audio_chunk": base64.b64encode(data[i:i + self.chunk_bytes * 3]).decode()})
+            # a piece of the sentence the watch is recording: kept until "sentence_end"
+            # (a 0.4 watch sends the whole sentence in one message, without the end marker)
+            self.last_activity = time.monotonic()
+            self.sentence += data
+            if not self.pieces:
+                await self.send_sentence()
             return
         if self.el is not None:
             if rms(data[:FRAME_BYTES]) >= self.wake_rms:  # the user is talking: not idle
@@ -333,6 +365,17 @@ class Session:
             self.preroll.clear(); self.loud = 0
             await self.open_conversation(first_message="", preroll=pre)
 
+    async def send_sentence(self):
+        """the whole sentence at once, in chunks, so the agent hears it unbroken even if the Wi-Fi made it late"""
+        data = bytes(self.sentence); self.sentence.clear()
+        if self.el is None or not data:
+            return
+        self.last_activity = self.last_sentence = time.monotonic()
+        self.muted = False
+        log.info("sentence from the watch: %.1f s", len(data) / (RATE * 2))
+        for i in range(0, len(data), self.chunk_bytes * 3):
+            await self.el.send_json({"user_audio_chunk": base64.b64encode(data[i:i + self.chunk_bytes * 3]).decode()})
+
     async def feed_silence(self, el):
         """A sentence-mode watch sends only what it heard: between sentences the agent gets silence in
         real time, as from a live microphone, so its turn-taking and timeouts behave as usual."""
@@ -347,7 +390,36 @@ class Session:
 
     # ---- ElevenLabs -> watch ----
     async def send_speech(self, pcm: bytes):
-        await self.dev.send_bytes(self.enc.encode(pcm) if self.codec == "adpcm" else pcm)
+        """queue speech for the watch; the sender paces it when the watch reports its buffer"""
+        self.outq.append((self.enc.encode(pcm) if self.codec == "adpcm" else pcm, len(pcm) * 1000 // (RATE * 2)))
+        self.out_event.set()
+
+    async def sender(self):
+        """Speech to the watch, as fast as the link allows, but never more than AHEAD_MAX_MS beyond what the
+        watch says it still has to play (its ring holds 90 s): the rest of a long story waits here, on the NAS."""
+        while not self.dev.closed:
+            if not self.outq:
+                self.out_event.clear()
+                await self.out_event.wait()
+                continue
+            item, ms = self.outq[0]
+            if (ms and self.watch_buf_ms is not None and
+                    self.watch_buf_ms + self.sent_since_buf_ms + ms > self.ahead_max_ms):
+                await asyncio.sleep(0.2)
+                continue
+            self.outq.popleft()
+            try:
+                if isinstance(item, dict):
+                    await self.dev.send_json(item)
+                else:
+                    await self.dev.send_bytes(item)
+                    self.sent_since_buf_ms += ms
+            except Exception:  # noqa: BLE001 - the watch is gone
+                return
+
+    def drop_speech(self):
+        self.outq.clear()
+        self.pending.clear()
 
     async def push_pending(self):
         """send the whole 20 ms frames waiting in pending (several per message with ADPCM)"""
@@ -371,7 +443,8 @@ class Session:
     def arm_audio_end(self):
         """The watch holds the answer's speech and plays it in one go when told the answer is complete.
         ElevenLabs sends no 'audio done' event: the answer is complete once its text has arrived and no
-        audio has come for end_quiet_s (its TTS sends ~10 s of audio per burst, with gaps up to ~1.5 s)."""
+        audio has come for end_quiet_s (its TTS sends ~10 s of audio per burst, with gaps up to ~1.5 s: an early end only lets
+        the watch start on the first burst, the next one comes while it plays)."""
         if self.end_task:
             self.end_task.cancel()
         if self.answer_done and self.answer_audio:
@@ -381,9 +454,10 @@ class Session:
         await asyncio.sleep(self.end_quiet_s)
         if self.tail_task and not self.tail_task.done():
             await asyncio.sleep(0.2)
-        self.answer_done = self.answer_audio = False
-        if not self.dev.closed:
-            await self.dev.send_json({"type": "audio_end"})
+        self.answer_audio = False   # answer_done stays: a later burst of the same answer gets its own audio_end
+        if not self.dev.closed:   # behind the speech already queued
+            self.outq.append(({"type": "audio_end"}, 0))
+            self.out_event.set()
 
     async def downlink(self, el):
         try:
@@ -418,6 +492,8 @@ class Session:
             log.info("conversation %s started", meta.get("conversation_id"))
             await self.dev.send_json({"type": "ready", "conversation_id": meta.get("conversation_id")})
             await self.set_state("listening")
+        elif t == "audio" and self.muted:
+            return
         elif t == "audio":
             pcm = base64.b64decode(m.get("audio_event", {}).get("audio_base_64", ""))
             pcm = resample_pcm16(pcm, self.out_rate, RATE)
@@ -439,7 +515,7 @@ class Session:
             if self.end_task:
                 self.end_task.cancel()
             self.answer_done = self.answer_audio = False
-            self.pending.clear()
+            self.drop_speech()
             self.last_activity = time.monotonic()
             self.play_end = 0.0
             await self.dev.send_json({"type": "interrupt"})
@@ -450,6 +526,8 @@ class Session:
             self.last_activity = time.monotonic()
             self.last_user_text, self.last_user_at = text, time.monotonic()   # for email send confirmation
             follow_language(text)
+            self.muted = False
+            self.answer_done = False   # a new turn
             if self.log_text:
                 log.info("user: %s", text)
             await self.dev.send_json({"type": "user_text", "text": text})
@@ -534,7 +612,7 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
     else:
         await s.set_state("idle")    # tap to talk: nothing open, nothing billed until {"type":"wake"}
     t0 = time.monotonic()
-    tasks = [asyncio.create_task(s.uplink()), asyncio.create_task(s.watchdog())]
+    tasks = [asyncio.create_task(s.uplink()), asyncio.create_task(s.watchdog()), asyncio.create_task(s.sender())]
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for t in done:

@@ -42,7 +42,9 @@ static const char *TAG = "net";
 volatile int g_link_state = LINK_OFFLINE;
 static esp_websocket_client_handle_t s_ws;
 static volatile bool s_ws_up;
-static QueueHandle_t s_up;   // recorded sentences waiting to be sent
+static QueueHandle_t s_up;   // pieces of sentences waiting to be sent
+static int64_t s_mic_t0;
+static int s_st_gap_max, s_st_gaps, s_st_up_max;
 static char *s_headers;
 static volatile uint32_t s_rx_audio;
 static volatile int64_t s_last_activity;   // last real speech (either side)
@@ -61,35 +63,48 @@ static char *cfg_str(nvs_handle_t h, const char *key)
 }
 
 // ---------------------------------------------------------------- uplink
-// Record, then send: the watch listens for a sentence (it starts when the voice is loud for 60 ms and ends
-// after 800 ms of quiet), keeps it in PSRAM, then sends it as one ADPCM message. A Wi-Fi stall only delays
-// the sentence: the agent always gets it whole, never cut in the middle. Nothing is recorded while Lapinou
-// speaks (or holds an answer), so he cannot be interrupted and never hears himself.
-#define UTT_MAX (SR_UP * 15)        // 15 s per sentence
+// Sentences: the watch listens for a sentence (it starts when the voice is loud for 60 ms and ends after
+// 600 ms of quiet) and sends it in pieces while it is being said, then a "sentence_end" message. The relay
+// keeps the pieces and gives the agent the whole sentence at once, so a Wi-Fi stall only delays it, never
+// cuts it in the middle, and most of it is already on the NAS when the user stops talking. Nothing is
+// recorded while Lapinou speaks: he never hears himself (a short press on BOOT stops him, see session_task).
 #define SR_UP 16000
 #define FRAME_SAMPLES_UP (FRAME_BYTES / 2)
+#define UTT_MAX (SR_UP * 15)        // 15 s per sentence
 #define PRE_FRAMES 15               // 300 ms kept before the start
-#define START_RMS 500
+#define START_RMS 250
 #define START_FRAMES 3
-#define END_RMS 350
-#define END_FRAMES 40               // 800 ms of quiet ends the sentence
-#define MIN_VOICE_FRAMES 8          // shorter is a knock, not speech
+#define END_RMS 150
+#define END_FRAMES 30               // 600 ms of quiet ends the sentence
+#define PIECE_FRAMES 16             // 320 ms per piece sent while talking
+#define MIN_VOICE_FRAMES 6          // shorter is a knock, not speech
 #define ECHO_TAIL_US 500000         // after Lapinou has spoken, the room still rings a little
-typedef struct { int16_t *pcm; int samples; } utt_t;
-static int16_t *s_utt_buf[3];       // one being sent, one waiting, one being recorded
+enum { PIECE, PIECE_END, PIECE_CANCEL };
+typedef struct { int16_t *pcm; int samples; int kind; } utt_t;
+static int16_t *s_utt_buf[3];       // sentences rotate: a piece of the previous one may still be in the queue
 static volatile int s_up_drops;
+
+static void up_piece(int16_t *pcm, int samples, int kind)
+{
+    utt_t u = {pcm, samples, kind};
+    if (xQueueSend(s_up, &u, 0) != pdTRUE) s_up_drops++;
+}
 
 static void on_mic_frame(const int16_t *pcm, int samples)
 {
     static int16_t *pre;            // last PRE_FRAMES frames
-    static int pre_pos, loud, quiet, voice, cur, len;
+    static int pre_pos, loud, quiet, voice, cur, len, sent;
     static bool rec;
     static int64_t spoke_t;
     if (!pre) pre = heap_caps_malloc(PRE_FRAMES * FRAME_BYTES, MALLOC_CAP_SPIRAM);
     if (!s_ws_up || !pre || !s_utt_buf[2]) { rec = false; loud = 0; return; }
     int64_t now = esp_timer_get_time();
     if (audio_play_buffered_ms() > 0) spoke_t = now;
-    if (now - spoke_t < ECHO_TAIL_US) { rec = false; loud = 0; return; }   // Lapinou is talking
+    if (now - spoke_t < ECHO_TAIL_US) {   // Lapinou is talking
+        if (rec) { rec = false; up_piece(NULL, 0, PIECE_CANCEL); cur = (cur + 1) % 3; }
+        loud = 0;
+        return;
+    }
     int64_t e = 0;
     for (int i = 0; i < samples; i++) e += (int32_t)pcm[i] * pcm[i];
     int rms2 = e / samples;
@@ -98,50 +113,63 @@ static void on_mic_frame(const int16_t *pcm, int samples)
         pre_pos = (pre_pos + 1) % PRE_FRAMES;
         loud = rms2 > START_RMS * START_RMS ? loud + 1 : 0;
         if (loud < START_FRAMES) return;
-        rec = true; quiet = 0; voice = loud; len = 0; loud = 0;
+        rec = true; quiet = 0; voice = loud; len = sent = 0; loud = 0;
         for (int k = 0; k < PRE_FRAMES; k++) {   // the start of the word is in the pre-roll
             memcpy(s_utt_buf[cur] + len, pre + ((pre_pos + k) % PRE_FRAMES) * FRAME_SAMPLES_UP, FRAME_BYTES);
             len += FRAME_SAMPLES_UP;
         }
         s_last_activity = now;
-        ESP_LOGI(TAG, "mic: recording a sentence");
+        ESP_LOGI(TAG, "mic: sentence starts");
         return;
     }
     memcpy(s_utt_buf[cur] + len, pcm, FRAME_BYTES);
     len += FRAME_SAMPLES_UP;
     if (rms2 > END_RMS * END_RMS) { quiet = 0; voice++; s_last_activity = now; } else quiet++;
-    if (quiet < END_FRAMES && len + FRAME_SAMPLES_UP <= UTT_MAX) return;
+    bool done = quiet >= END_FRAMES || len + FRAME_SAMPLES_UP > UTT_MAX;
+    if (!done) {
+        if (len - sent >= PIECE_FRAMES * FRAME_SAMPLES_UP) { up_piece(s_utt_buf[cur] + sent, len - sent, PIECE); sent = len; }
+        return;
+    }
     rec = false;
-    if (voice < MIN_VOICE_FRAMES) return;
-    utt_t u = {s_utt_buf[cur], len};
-    if (xQueueSend(s_up, &u, 0) != pdTRUE) { s_up_drops++; return; }   // still sending the previous one
-    ESP_LOGI(TAG, "mic: sentence of %d ms recorded, sending", len * 1000 / SR_UP);
+    s_mic_t0 = now;   // the sentence ended
+    if (voice < MIN_VOICE_FRAMES) up_piece(NULL, 0, PIECE_CANCEL);
+    else {
+        up_piece(s_utt_buf[cur] + sent, len - sent, PIECE_END);
+        ESP_LOGI(TAG, "mic: sentence of %d ms ends", len * 1000 / SR_UP);
+    }
     cur = (cur + 1) % 3;
 }
-
-// link quality for the current conversation, sent to the relay every 10 s (bench without the USB cable)
-static int s_st_gap_max, s_st_gaps, s_st_up_max;
-static int s_moves, s_roams;   // since boot
-static unsigned s_st_ur0;
 
 static void uplink_task(void *arg)
 {
     uint8_t *z = heap_caps_malloc(ADPCM_HDR + UTT_MAX / 2, MALLOC_CAP_SPIRAM);
     utt_t u;
+    adpcm_state_t enc = {0};
     for (;;) {
         xQueueReceive(s_up, &u, portMAX_DELAY);
-        if (s_up_drops) { ESP_LOGW(TAG, "uplink: %d sentence(s) dropped while sending", s_up_drops); s_up_drops = 0; }
-        adpcm_state_t enc = {0};
-        int len = adpcm_encode(&enc, u.pcm, u.samples & ~1, z);
-        if (!s_ws_up || !esp_websocket_client_is_connected(s_ws)) { ESP_LOGW(TAG, "uplink: no link, sentence lost"); continue; }
+        if (s_up_drops) { ESP_LOGW(TAG, "uplink: %d piece(s) dropped (queue full)", s_up_drops); s_up_drops = 0; }
+        if (!s_ws_up || !esp_websocket_client_is_connected(s_ws)) continue;
         int64_t t0 = esp_timer_get_time();
-        int r = esp_websocket_client_send_bin(s_ws, (const char *)z, len, pdMS_TO_TICKS(20000));
+        int r = 0;
+        if (u.samples >= 2) {
+            int len = adpcm_encode(&enc, u.pcm, u.samples & ~1, z);
+            r = esp_websocket_client_send_bin(s_ws, (const char *)z, len, pdMS_TO_TICKS(20000));
+        }
+        if (r >= 0 && u.kind != PIECE) {
+            const char *js = u.kind == PIECE_END ? "{\"type\":\"sentence_end\"}" : "{\"type\":\"sentence_cancel\"}";
+            r = esp_websocket_client_send_text(s_ws, js, strlen(js), pdMS_TO_TICKS(20000));
+        }
         int dt = (int)((esp_timer_get_time() - t0) / 1000);
         if (dt > s_st_up_max) s_st_up_max = dt;
         if (r < 0) ESP_LOGW(TAG, "uplink: send failed after %d ms", dt);
-        else ESP_LOGI(TAG, "uplink: sentence sent (%d bytes) in %d ms", len, dt);
+        else if (u.kind == PIECE_END)
+            ESP_LOGI(TAG, "uplink: sentence on the relay %d ms after it ended", (int)((esp_timer_get_time() - s_mic_t0) / 1000));
     }
 }
+
+// link quality for the current conversation, sent to the relay every 10 s (bench without the USB cable)
+static int s_moves, s_roams;   // since boot
+static unsigned s_st_ur0;
 
 // ---------------------------------------------------------------- downlink
 static void send_ring_text(void)
@@ -231,8 +259,8 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         ESP_LOGI(TAG, "relay connected (TCP_NODELAY on %d socket%s)", nd, nd == 1 ? "" : "s");
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
-        char hello[96];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 0.4\",\"codec\":\"adpcm\",\"rssi\":%d}", ap.rssi);
+        char hello[128];
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 0.5\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"rssi\":%d}", ap.rssi);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;
         s_ws_up = true;
@@ -772,6 +800,7 @@ void net_wake(void)
     if (s_wifi_off) {
         s_wifi_off = false;
         esp_wifi_start();
+        esp_wifi_set_ps(WIFI_PS_NONE);
         esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
         wifi_begin();   // fresh join: the strongest known network in range, or the setup network
         ESP_LOGI(TAG, "wifi on (awake)");
@@ -837,6 +866,12 @@ static void session_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(300));
         } else if (prev == 1 && lvl == 0) {   // pressed
             if (g_sleep) g_wake_req = true;
+            else if (s_session && (audio_play_buffered_ms() > 0 || audio_speech_held())) {   // Lapinou talks: stop him
+                audio_play_flush();
+                const char *js = "{\"type\":\"stop_speaking\"}";
+                esp_websocket_client_send_text(s_ws, js, strlen(js), pdMS_TO_TICKS(500));
+                ESP_LOGI(TAG, "button: speech stopped, listening");
+            }
             else if (s_session) session_close("button"); else session_open();
             vTaskDelay(pdMS_TO_TICKS(300));   // debounce
         }
@@ -853,6 +888,17 @@ static void session_task(void *arg)
                 wifi_ap_record_t ap;
                 if (moved || (esp_wifi_sta_get_ap_info(&ap) == ESP_OK && ap.rssi < -75)) roam_check(moved ? "moved" : "weak signal");
                 last_roam = now;
+            }
+        }
+        {   // while an answer is held or playing, tell the relay how much is queued: it paces long answers
+            static int64_t last_buf;
+            int64_t now = esp_timer_get_time();
+            int ms = audio_play_buffered_ms();
+            if (s_session && s_ws_up && (ms > 0 || audio_speech_held()) && now - last_buf > 1000000) {
+                last_buf = now;
+                char js[48];
+                int n = snprintf(js, sizeof(js), "{\"type\":\"buf\",\"ms\":%d}", ms);
+                esp_websocket_client_send_text(s_ws, js, n, pdMS_TO_TICKS(100));
             }
         }
         {
@@ -1027,7 +1073,7 @@ void net_start(void)
     s_ws = esp_websocket_client_init(&wcfg);
     esp_websocket_register_events(s_ws, WEBSOCKET_EVENT_ANY, ws_event, NULL);
 
-    s_up = xQueueCreateWithCaps(1, sizeof(utt_t), MALLOC_CAP_SPIRAM);   // internal RAM is scarce
+    s_up = xQueueCreateWithCaps(64, sizeof(utt_t), MALLOC_CAP_SPIRAM);   // internal RAM is scarce
     for (int i = 0; i < 3; i++) s_utt_buf[i] = heap_caps_malloc(UTT_MAX * 2, MALLOC_CAP_SPIRAM);
     xTaskCreatePinnedToCore(uplink_task, "uplink", 4096, NULL, 6, NULL, 0);
     xTaskCreatePinnedToCoreWithCaps(session_task, "session", 6144, NULL, 5, NULL, 0, MALLOC_CAP_SPIRAM);   // stacks in PSRAM: internal RAM is for Wi-Fi and TLS
