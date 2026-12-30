@@ -1086,7 +1086,7 @@ void app_main(void)
                 if (play_show("nouvelan")) continue;
             }
         }
-        audio_set_hold_lead_s(g_game ? 6 : 10);   // in a game the turns are short: a shorter wait before he speaks
+        audio_set_hold_lead_s(g_game ? 4 : 10);   // in a game the turns are short: a shorter wait before he speaks
         int c = wanted_cat();
         {   // a game turn being worked out: a soft thinking tune once, instead of silence (the mic is off
             // while an answer is held; it plays under the voice and fades as soon as the voice starts)
