@@ -99,7 +99,7 @@ static void on_mic_frame(const int16_t *pcm, int samples)
     if (!pre) pre = heap_caps_malloc(PRE_FRAMES * FRAME_BYTES, MALLOC_CAP_SPIRAM);
     if (!s_ws_up || !pre || !s_utt_buf[2]) { rec = false; loud = 0; return; }
     int64_t now = esp_timer_get_time();
-    if (audio_play_buffered_ms() > 0) spoke_t = now;
+    if (audio_play_buffered_ms() > 0 || audio_sfx_buffered_ms() > 0) spoke_t = now;   // speech or a sound
     if (now - spoke_t < ECHO_TAIL_US) {   // Lapinou is talking
         if (rec) { rec = false; up_piece(NULL, 0, PIECE_CANCEL); cur = (cur + 1) % 3; }
         loud = 0;
@@ -260,7 +260,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
         char hello[128];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 0.6\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"rssi\":%d}", ap.rssi);
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 0.7\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"rssi\":%d}", ap.rssi);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;
         s_ws_up = true;
@@ -1000,6 +1000,9 @@ static void console_task(void *arg)
             line[n] = 0;
             int x, y;
             if (sscanf(line + 4, "%d %d", &x, &y) == 2) ui_fake_tap(x, y);
+        } else if (n == 4 && !strncmp(line, "batt", 4)) {   // the battery gauge's raw registers
+            extern void batt_dump(void);
+            batt_dump();
         } else if (n == 9 && !strncmp(line, "wifireset", 9)) {   // forget the networks added from the setup page
             xTaskCreatePinnedToCore(wifireset_task, "wifireset", 3072, NULL, 3, NULL, 0);   // flash write: not from a PSRAM stack
         } else if (n == 1 && line[0] == 'b') {

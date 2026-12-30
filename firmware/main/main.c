@@ -54,7 +54,40 @@ static int gauge_u16(uint8_t reg)
     return v[0] | v[1] << 8;
 }
 int batt_mv(void) { return gauge_u16(0x08); }        // Voltage()
-int batt_pct(void) { return gauge_u16(0x2C); }       // StateOfCharge()
+int batt_ma(void);
+// Charge in %, from the voltage. The gauge's own StateOfCharge() is not usable on this board: it read 30 %
+// at 4.13-4.16 V after hours on USB (full), and 24 % at 3.92 V on battery; it was never set up for this
+// cell. The open-circuit voltage is estimated by taking out the drop across the cell's resistance
+// (current x ~0.2 ohm: the screen and Wi-Fi draw ~300 mA, charging pushes ~330 mA), then a Li-ion curve.
+static const int16_t OCV_MV[] = {3300, 3400, 3500, 3600, 3650, 3700, 3750, 3800, 3900, 4000, 4100, 4180};
+static const int8_t OCV_PCT[] = {0, 2, 6, 13, 22, 35, 45, 55, 68, 80, 91, 100};
+int batt_pct(void)
+{
+    static int64_t t;
+    static int pct = -1;
+    static float ocv_f;
+    int64_t now = esp_timer_get_time();
+    if (pct >= 0 && now - t < 2000000) return pct;
+    int mv = batt_mv(), ma = batt_ma();
+    if (mv <= 0) return pct;
+    t = now;
+    float ocv = mv - ma * 0.2f;                       // ma > 0 charging, < 0 discharging
+    if (ma >= 0 && ma < 25 && mv >= 4120) ocv = 4180; // on USB, charge finished: full
+    ocv_f = pct < 0 ? ocv : ocv_f + (ocv - ocv_f) * 0.25f;   // smooth the steps of the load
+    int n = sizeof(OCV_MV) / sizeof(OCV_MV[0]), p = 100;
+    if (ocv_f <= OCV_MV[0]) p = 0;
+    else for (int i = 1; i < n; i++)
+        if (ocv_f < OCV_MV[i]) { p = OCV_PCT[i - 1] + (int)((ocv_f - OCV_MV[i - 1]) * (OCV_PCT[i] - OCV_PCT[i - 1]) / (OCV_MV[i] - OCV_MV[i - 1])); break; }
+    pct = p;
+    return pct;
+}
+void batt_dump(void)   // USB console "batt": the gauge's raw registers next to our estimate
+{
+    ESP_LOGI("batt", "voltage %d mV, current %d mA, status 0x%04x, gauge SOC %d %%, remaining %d mAh, full %d mAh, "
+             "design %d mAh, temp %.1f C, cycles %d | estimate %d %%",
+             batt_mv(), batt_ma(), gauge_u16(0x0A), gauge_u16(0x2C), gauge_u16(0x10), gauge_u16(0x12),
+             gauge_u16(0x3C), gauge_u16(0x06) / 10.0 - 273.15, gauge_u16(0x2A), batt_pct());
+}
 int batt_ma(void) { int v = gauge_u16(0x0C); return v < 0 ? 0 : (int16_t)v; }   // Current(), < 0 = discharging
 // On USB-C power (charging, or full and drawing nothing from the battery): BatteryStatus() DSG bit clear.
 // Checked every 2 s at most.
@@ -383,12 +416,13 @@ static void sfx_task(void *arg)
         size_t n;
         #define SFX_QUIET() (!s_sfx_force && net_session_active())
         while (!s_sfx_stop && !SFX_QUIET() && !g_sleep && (n = fread(buf, 2, 1600, f)) > 0) {
-            while (audio_play_buffered_ms() > 400 && !s_sfx_stop && !SFX_QUIET()) vTaskDelay(pdMS_TO_TICKS(20));
-            audio_play_write(buf, n * 2);
+            while (audio_sfx_buffered_ms() > 400 && !s_sfx_stop && !SFX_QUIET()) vTaskDelay(pdMS_TO_TICKS(20));
+            audio_sfx_write(buf, n * 2);   // its own ring: the speech is never touched
         }
         fclose(f);
-        if (s_sfx_stop || SFX_QUIET() || g_sleep) audio_play_flush();
-        while (audio_play_buffered_ms() > 0 && !SFX_QUIET()) vTaskDelay(pdMS_TO_TICKS(20));
+        if (s_sfx_stop || SFX_QUIET() || g_sleep) audio_sfx_flush();
+        while (audio_sfx_buffered_ms() > 0 && !s_sfx_stop && !SFX_QUIET()) vTaskDelay(pdMS_TO_TICKS(20));
+        if (s_sfx_stop) audio_sfx_flush();
         s_sfx_on = false;
         s_sfx_force = false;
     }
@@ -957,7 +991,7 @@ void app_main(void)
             static int64_t quiet_since, asked, spoke;
             int64_t now = esp_timer_get_time();
             if (!g_show[0]) asked = spoke = 0;
-            else if (!asked) asked = now;
+            else if (!asked || audio_speech_held()) asked = now;   // the answer is still coming: its show waits for it
             bool talking = audio_play_buffered_ms() > 0 && !audio_speech_held() && !s_sfx_on;   // the link state may lag on weak Wi-Fi: trust the speaker
             if (asked && talking) spoke = now;
             if (!g_show[0] || talking) quiet_since = now;
@@ -1005,7 +1039,8 @@ void app_main(void)
                 int64_t first = act + (usb ? 60 : 40 + esp_random() % 20) * 1000000LL;
                 if (!next_surprise || next_surprise > first || !usb) next_surprise = first;
             }
-            if (c == CAT_IDLE && s_cats == &s_flash_cats && !net_session_active() && !g_sleep && now > next_surprise &&
+            if (c == CAT_IDLE && s_cats == &s_flash_cats && !net_session_active() && !g_sleep && !g_game && !g_story &&
+                !g_ringing && !s_sfx_on && audio_play_buffered_ms() == 0 && now > next_surprise &&
                 (usb || since_act < 2)) {
                 since_act++;
                 next_surprise = now + (usb ? 60 + esp_random() % 120 : 55 + esp_random() % 25) * 1000000LL;

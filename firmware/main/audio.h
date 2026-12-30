@@ -9,6 +9,9 @@ int audio_speech_write(const void *pcm, int bytes);   // relay speech: held unti
 void audio_speech_release(void);   // the relay says the answer is complete: play it
 bool audio_speech_held(void);      // speech is queued but not playing yet
 void audio_play_flush(void);
+int audio_sfx_write(const void *pcm, int bytes);   // card sounds, cues: own ring, mixed over the speech
+void audio_sfx_flush(void);
+int audio_sfx_buffered_ms(void);
 int audio_play_buffered_ms(void);
 unsigned audio_underruns(void);   // playback underruns since boot
 void audio_cue(bool open);

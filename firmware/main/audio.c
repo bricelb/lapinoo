@@ -56,6 +56,36 @@ int audio_play_write(const void *pcm, int bytes)
     return n * 2;
 }
 
+// Card sounds, cues and the alarm tune have their own small ring, mixed over the speech: stopping a sound
+// never touches the speech, and a held answer never holds a sound. An answer only starts once the sound
+// in front of it has finished, so the two do not talk over each other.
+#define FX_SAMPLES (SR * 2)
+static int16_t *s_fx;
+static volatile uint32_t s_fx_rd, s_fx_wr;
+
+int audio_sfx_write(const void *pcm, int bytes)
+{
+    const int16_t *p = pcm;
+    int n = bytes / 2;
+    if (!s_fx) return 0;
+    xSemaphoreTake(s_ring_mx, portMAX_DELAY);
+    uint32_t space = FX_SAMPLES - (s_fx_wr - s_fx_rd);
+    if (n > (int)space) n = space;
+    for (int i = 0; i < n; i++) s_fx[(s_fx_wr + i) % FX_SAMPLES] = p[i];
+    s_fx_wr += n;
+    xSemaphoreGive(s_ring_mx);
+    return n * 2;
+}
+
+void audio_sfx_flush(void)
+{
+    xSemaphoreTake(s_ring_mx, portMAX_DELAY);
+    s_fx_rd = s_fx_wr;
+    xSemaphoreGive(s_ring_mx);
+}
+
+int audio_sfx_buffered_ms(void) { return (int)((s_fx_wr - s_fx_rd) * 1000 / SR); }
+
 int audio_speech_write(const void *pcm, int bytes)
 {
     xSemaphoreTake(s_ring_mx, portMAX_DELAY);
@@ -99,7 +129,11 @@ static void tone(const int *notes, int count, int ms, float amp)
             float env = i < 160 ? i / 160.0f : (n - i < 480 ? (n - i) / 480.0f : 1.0f);
             buf[i] = (int16_t)(amp * env * 32767.0f * sinf(2 * (float)M_PI * notes[k] * i / SR));
         }
-        audio_play_write(buf, n * 2);
+        for (int done = 0; done < n;) {   // the sound ring holds 2 s: feed it as it plays
+            int w = audio_sfx_write(buf + done, (n - done) * 2) / 2;
+            done += w;
+            if (done < n) vTaskDelay(pdMS_TO_TICKS(40));
+        }
     }
     free(buf);
 }
@@ -135,6 +169,8 @@ static void spk_task(void *arg)
             s_hold = false;
         }
         if (s_hold) avail = s_hold_from - s_rd;   // play what came before (the opening cue), keep the speech
+        uint32_t fx_avail = s_fx_wr - s_fx_rd;
+        if (!playing && fx_avail > 0) avail = 0;   // a sound is playing: the answer waits for its end
         if (!playing && (avail >= PREBUFFER_SAMPLES || (avail > 0 && esp_timer_get_time() - idle_since > 400000))) {
             playing = true; fade_in = FADE;
         }
@@ -144,20 +180,24 @@ static void spk_task(void *arg)
             n = avail < FRAME_SAMPLES ? avail : FRAME_SAMPLES;
             if (n < FRAME_SAMPLES) { if (n) s_underruns++; stop = true; }
         }
+        int nf = fx_avail < FRAME_SAMPLES ? fx_avail : FRAME_SAMPLES;
         for (int i = 0; i < FRAME_SAMPLES; i++) {
             int32_t v = i < n ? s_ring[(s_rd + i) % RING_SAMPLES] : 0;
+            if (fade_in > 0 && i < n) { v = v * (FADE - fade_in) / FADE; fade_in--; }
+            if (stop && i >= n - FADE && i < n) v = v * (n - i) / FADE;
+            if (i < nf) v += s_fx[(s_fx_rd + i) % FX_SAMPLES];
             if (v >= 32000 || v <= -32000) s_clip++;
             // -3 dB, then a soft knee above ~60% so peaks round off instead of clipping the small speaker
             v = v * 7 / 10;
             if (v > 14000) v = 14000 + (v - 14000) / 3; else if (v < -14000) v = -14000 + (v + 14000) / 3;
-            if (fade_in > 0 && i < n) { v = v * (FADE - fade_in) / FADE; fade_in--; }
-            if (stop && i >= n - FADE && i < n) v = v * (n - i) / FADE;
+            if (v > 32767) v = 32767; else if (v < -32768) v = -32768;
             buf[i * SPK_CH] = v;
             buf[i * SPK_CH + 1] = v;
             buf[i * SPK_CH + 2] = 0;
             buf[i * SPK_CH + 3] = 0;
         }
         s_rd += n;
+        s_fx_rd += nf;
         if (stop || !playing) { playing = false; if (avail == 0 || stop) idle_since = esp_timer_get_time(); }
         xSemaphoreGive(s_ring_mx);
         int64_t now = esp_timer_get_time();
@@ -227,6 +267,7 @@ void audio_set_volume(int vol)
 void audio_start(void)
 {
     s_ring = heap_caps_malloc(RING_SAMPLES * 2, MALLOC_CAP_SPIRAM);
+    s_fx = heap_caps_malloc(FX_SAMPLES * 2, MALLOC_CAP_SPIRAM);
     s_ring_mx = xSemaphoreCreateMutex();
     set_codec_board_type("S3_LCD_1_85B");
     codec_init_cfg_t cfg = {

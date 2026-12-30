@@ -249,10 +249,10 @@ static void ring(const alarm_t *a)
     int64_t t_end = esp_timer_get_time() + 60000000LL;
     while (!g_ring_ack && esp_timer_get_time() < t_end) {
         audio_melody();
-        while (!g_ring_ack && audio_play_buffered_ms() > 0) vTaskDelay(pdMS_TO_TICKS(100));
+        while (!g_ring_ack && audio_sfx_buffered_ms() > 0) vTaskDelay(pdMS_TO_TICKS(100));
         for (int i = 0; i < 8 && !g_ring_ack; i++) vTaskDelay(pdMS_TO_TICKS(100));   // short pause between rings
     }
-    audio_play_flush();
+    audio_sfx_flush();
     g_ringing = false;
     ESP_LOGI(TAG, "ring stopped (%s)", g_ring_ack ? "acknowledged" : "60 s");
     g_ring_pending = true;
