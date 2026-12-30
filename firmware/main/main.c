@@ -54,7 +54,40 @@ static int gauge_u16(uint8_t reg)
     return v[0] | v[1] << 8;
 }
 int batt_mv(void) { return gauge_u16(0x08); }        // Voltage()
-int batt_pct(void) { return gauge_u16(0x2C); }       // StateOfCharge()
+int batt_ma(void);
+// Charge in %, from the voltage. The gauge's own StateOfCharge() is not usable on this board: it read 30 %
+// at 4.13-4.16 V after hours on USB (full), and 24 % at 3.92 V on battery; it was never set up for this
+// cell. The open-circuit voltage is estimated by taking out the drop across the cell's resistance
+// (current x ~0.2 ohm: the screen and Wi-Fi draw ~300 mA, charging pushes ~330 mA), then a Li-ion curve.
+static const int16_t OCV_MV[] = {3300, 3400, 3500, 3600, 3650, 3700, 3750, 3800, 3900, 4000, 4100, 4180};
+static const int8_t OCV_PCT[] = {0, 2, 6, 13, 22, 35, 45, 55, 68, 80, 91, 100};
+int batt_pct(void)
+{
+    static int64_t t;
+    static int pct = -1;
+    static float ocv_f;
+    int64_t now = esp_timer_get_time();
+    if (pct >= 0 && now - t < 2000000) return pct;
+    int mv = batt_mv(), ma = batt_ma();
+    if (mv <= 0) return pct;
+    t = now;
+    float ocv = mv - ma * 0.2f;                       // ma > 0 charging, < 0 discharging
+    if (ma >= 0 && ma < 25 && mv >= 4120) ocv = 4180; // on USB, charge finished: full
+    ocv_f = pct < 0 ? ocv : ocv_f + (ocv - ocv_f) * 0.25f;   // smooth the steps of the load
+    int n = sizeof(OCV_MV) / sizeof(OCV_MV[0]), p = 100;
+    if (ocv_f <= OCV_MV[0]) p = 0;
+    else for (int i = 1; i < n; i++)
+        if (ocv_f < OCV_MV[i]) { p = OCV_PCT[i - 1] + (int)((ocv_f - OCV_MV[i - 1]) * (OCV_PCT[i] - OCV_PCT[i - 1]) / (OCV_MV[i] - OCV_MV[i - 1])); break; }
+    pct = p;
+    return pct;
+}
+void batt_dump(void)   // USB console "batt": the gauge's raw registers next to our estimate
+{
+    ESP_LOGI("batt", "voltage %d mV, current %d mA, status 0x%04x, gauge SOC %d %%, remaining %d mAh, full %d mAh, "
+             "design %d mAh, temp %.1f C, cycles %d | estimate %d %%",
+             batt_mv(), batt_ma(), gauge_u16(0x0A), gauge_u16(0x2C), gauge_u16(0x10), gauge_u16(0x12),
+             gauge_u16(0x3C), gauge_u16(0x06) / 10.0 - 273.15, gauge_u16(0x2A), batt_pct());
+}
 int batt_ma(void) { int v = gauge_u16(0x0C); return v < 0 ? 0 : (int16_t)v; }   // Current(), < 0 = discharging
 // On USB-C power (charging, or full and drawing nothing from the battery): BatteryStatus() DSG bit clear.
 // Checked every 2 s at most.
@@ -364,10 +397,14 @@ static void map_cats(cats_t *c, const char *const names[NCAT][2])
 }
 
 // ---- little sounds from the card: /sdcard/lapinoo/snd/<name>.pcm, mono PCM16 16 kHz
+static bool s_reacted;            // a quiz reaction (bravo, pout) played this turn
+static char s_react_phrase;       // its recorded phrase, still to say
 static volatile bool s_sfx_on;     // a card sound is playing: the speaker buffer is not speech
 static volatile bool s_sfx_stop;
 static volatile bool s_sfx_force;  // asked by the agent: plays even during a conversation
 static char s_sfx_name[16];
+static volatile bool s_sfx_voice;  // the sound is one of his recorded phrases: the mouth moves with it
+static bool s_next_voice;          // (for the next sfx_play_ex)
 static TaskHandle_t s_sfx_task;
 
 static void sfx_task(void *arg)
@@ -380,15 +417,20 @@ static void sfx_task(void *arg)
         FILE *f = sd_mounted() ? fopen(path, "rb") : NULL;
         if (!f) { s_sfx_on = false; s_sfx_force = false; continue; }
         ESP_LOGI(TAG, "sound: %s", s_sfx_name);
+        audio_sfx_set_voice(s_sfx_voice);
         size_t n;
-        #define SFX_QUIET() (!s_sfx_force && net_session_active())
+        // quiet in a conversation unless the agent asked for it; and always once the voice plays
+        #define SFX_QUIET() ((!s_sfx_force && net_session_active()) || (audio_play_buffered_ms() > 0 && !audio_speech_held()))
         while (!s_sfx_stop && !SFX_QUIET() && !g_sleep && (n = fread(buf, 2, 1600, f)) > 0) {
-            while (audio_play_buffered_ms() > 400 && !s_sfx_stop && !SFX_QUIET()) vTaskDelay(pdMS_TO_TICKS(20));
-            audio_play_write(buf, n * 2);
+            while (audio_sfx_buffered_ms() > 400 && !s_sfx_stop && !SFX_QUIET()) vTaskDelay(pdMS_TO_TICKS(20));
+            audio_sfx_write(buf, n * 2);   // its own ring: the speech is never touched
         }
         fclose(f);
-        if (s_sfx_stop || SFX_QUIET() || g_sleep) audio_play_flush();
-        while (audio_play_buffered_ms() > 0 && !SFX_QUIET()) vTaskDelay(pdMS_TO_TICKS(20));
+        if (s_sfx_stop || SFX_QUIET() || g_sleep) audio_sfx_flush();
+        while (audio_sfx_buffered_ms() > 0 && !s_sfx_stop && !SFX_QUIET()) vTaskDelay(pdMS_TO_TICKS(20));
+        if (s_sfx_stop) audio_sfx_flush();
+        audio_sfx_set_voice(false);
+        s_sfx_voice = false;
         s_sfx_on = false;
         s_sfx_force = false;
     }
@@ -426,6 +468,8 @@ static bool on_request(const char *name)
 static void sfx_play_ex(const char *name, bool force)
 {
     if (!s_sfx_task || s_sfx_on || (!force && (net_session_active() || quiet_hours()))) return;
+    s_sfx_voice = s_next_voice;
+    s_next_voice = false;
     s_sfx_force = force;
     snprintf(s_sfx_name, sizeof(s_sfx_name), "%.8s", name);
     s_sfx_stop = false;
@@ -433,6 +477,22 @@ static void sfx_play_ex(const char *name, bool force)
     xTaskNotifyGive(s_sfx_task);
 }
 static void sfx_play(const char *name) { sfx_play_ex(name, false); }
+
+// one of his recorded phrases from the card (snd/v<lang><kind><1-4>.pcm: "vfb2" = French bravo n. 2), in the
+// language he speaks now; kind b = bravo, r = missed, w = a wait ("Hmm, voyons voir...")
+static void phrase_play(char kind)
+{
+    static int last[3];
+    int k = kind == 'b' ? 0 : kind == 'r' ? 1 : 2;
+    int n = 1 + esp_random() % 4;
+    if (n == last[k]) n = n % 4 + 1;
+    last[k] = n;
+    char nm[8];
+    snprintf(nm, sizeof(nm), "v%c%c%d", net_lang_en() ? 'e' : 'f', kind, n);
+    if (!s_sfx_task || s_sfx_on) return;
+    s_next_voice = true;
+    sfx_play_ex(nm, true);
+}
 
 static void sfx_stop(void)
 {
@@ -443,17 +503,31 @@ static void sfx_stop(void)
 
 static int wanted_cat(void)
 {
-    if (s_sfx_on && (s_sfx_force || !net_session_active())) return CAT_IDLE;   // a card sound, not speech
-    static int64_t heard;   // last time speech was playing: Wi-Fi gaps must not flip the mouth on and off
-    int64_t now = esp_timer_get_time();
-    if (audio_play_buffered_ms() > 60) heard = now;
-    if (heard && now - heard < 1500000) return CAT_SPEAK;
+    // a card sound is not speech (it has its own ring): it never changes the pose. It used to force the
+    // waiting pose, which put the "attente" scene right after a quiz reaction.
+    // the mouth follows the voice really coming out of the speaker (its level, frame by frame), with 120 ms
+    // for the speaker's own buffer, and stays open over the short pauses between words (500 ms)
+    int64_t now = esp_timer_get_time(), heard = audio_voice_out_us();
+    if (heard && now - heard < 500000 + 120000 && now > 0) return CAT_SPEAK;
+    // the answer is not over (its end has not come, the Wi-Fi stalled mid-question): he thinks, he does not
+    // wait for the user nor listen
+    if (audio_answer_open() && net_session_active()) return CAT_THINK;
     if (g_activity && esp_timer_get_time() - g_activity_t < 8000000 && g_link_state != LINK_LISTENING)
         return g_activity == ACTIVITY_READ ? CAT_READ : CAT_ACT;
+    // in a game, the turns are shown one by one: waiting for the answer (attente, suspense), hearing it
+    // (ecoute), working out the reaction (reflexion), then the reaction and the voice
+    if (g_game && (g_link_state == LINK_LISTENING || (g_link_state == LINK_SPEAKING && !audio_speech_held()))) {
+        if (net_user_talking()) return CAT_LISTEN;
+        int64_t end = net_sentence_end_us();
+        if (end && now - end < 6000000) return CAT_THINK;   // sent: the reaction is on its way
+        return CAT_IDLE;
+    }
     switch (g_link_state) {
     case LINK_LISTENING: return CAT_LISTEN;
     case LINK_THINKING:  return CAT_THINK;
-    case LINK_SPEAKING:  return CAT_SPEAK;
+    case LINK_SPEAKING:   // still receiving the answer
+        // the voice itself is handled above: no voice out now (a pause, a Wi-Fi gap, the end) = mouth closed
+        return audio_speech_held() ? CAT_THINK : CAT_LISTEN;
     default:             return CAT_IDLE;
     }
 }
@@ -461,6 +535,8 @@ static int wanted_cat(void)
 static int s_cur_cat = -1;
 
 // returns false when the loop was cut short because the conversation moved on
+static bool s_cut_on_voice;      // the loop playing gives way as soon as the voice is heard
+static int64_t s_cut_after;       // (voice heard after this time)
 static bool play(const tdv_loop_t *L, bool rect_mode)
 {
     acc_t a_dec = {0}, a_copy = {0}, a_push = {0}, a_total = {0};
@@ -479,7 +555,9 @@ static bool play(const tdv_loop_t *L, bool rect_mode)
         esp_task_wdt_reset();
         slot_t *s = &s_slot[sl];
         // cut to the new state unless we are about to land on the neutral pose anyway
-        if (s_cur_cat >= 0 && f > 0 && ((nfr - f > 10 && wanted_cat() != s_cur_cat) || ui_tap_pending() || (g_sleep_req && audio_play_buffered_ms() == 0))) { nfr = f; break; }
+        // (a quiz reaction cuts too: it plays when the answer is heard, not at the end of the thinking loop)
+        if (s_cut_on_voice && f > 0 && audio_voice_out_us() > s_cut_after) { nfr = f; break; }   // an early mime gives way to the voice
+        if (s_cur_cat >= 0 && f > 0 && ((nfr - f > 10 && wanted_cat() != s_cur_cat) || ui_tap_pending() || g_bravo || g_rate || (g_show_early && g_show[0] && audio_speech_held_ms() > 400) || (g_sleep_req && audio_play_buffered_ms() == 0))) { nfr = f; break; }
         int64_t now = esp_timer_get_time();
         if (now < next) {
             int64_t wait_ms = (next - now + 999) / 1000;
@@ -801,8 +879,10 @@ void app_main(void)
     s_cats = &s_flash_cats;
     if (s_key < 0 || find_loop("attente") < 0) { ESP_LOGE(TAG, "pack lacks neutre/attente loops"); return; }
     // scenes on the card, played from there without copying them into flash
-    static const char *const game_names[NCAT][2] = {{"attente", NULL}, {"ecoute", NULL}, {"reflexion", "suspense"},
+    static const char *const game_names[NCAT][2] = {{"attente", "suspense"}, {"ecoute", NULL}, {"reflexion", NULL},
                                                     {"parole1", "parole2"}, {"reflexion", NULL}, {"reflexion", NULL}};
+    // "suspense" (big eyebrows, rattle knocked three times) is a waiting-for-the-answer scene: never while
+    // Lapinou works out or says his own answer
     open_sd_pack("/sdcard/lapinoo/jeu.tdv", "game (rattle)", &s_game_pack, &s_game_cats, game_names);
     // story time with a big book (agent's mode_histoire tool)
     static const char *const story_names[NCAT][2] = {{"attente", NULL}, {"ecoute", NULL}, {"tourne", NULL},
@@ -940,6 +1020,7 @@ void app_main(void)
                 // leaving a card scene for the office: its "sortie" transition ends on the office pose
                 const pack_t *old = scene_pack(s_cats);
                 int out = want == &s_flash_cats && old != &s_flash_pack ? find_loop("sortie") : -1;
+                s_cut_on_voice = true; s_cut_after = esp_timer_get_time();   // a transition gives way to his voice
                 bool landed = out >= 0 && play(&s_loops[out], true);
                 use_pack(scene_pack(want));
                 s_cats = want;
@@ -950,15 +1031,29 @@ void app_main(void)
                 if (in2 >= 0 && esp_random() % 3 == 0) in = in2;
                 if (in >= 0) landed = play(&s_loops[in], true);
                 else if (want != &s_flash_cats) landed = false;
+                s_cut_on_voice = false;
                 if (!landed) play(&s_loops[s_key], false);
             }
         }
         {   // a show the agent asked for, once its sentence has been spoken
             static int64_t quiet_since, asked, spoke;
             int64_t now = esp_timer_get_time();
+            // the weather: he mimes it while its answer comes in, and gives way to his voice; a mime cut
+            // short (a quick answer) plays again once he has spoken
+            if (g_show[0] && g_show_early && audio_speech_held() && audio_speech_held_ms() > 400) {
+                char nm[12];
+                snprintf(nm, sizeof(nm), "%s", g_show);
+                g_show_early = false;
+                s_cut_on_voice = true; s_cut_after = now;
+                int64_t t0 = now;
+                bool shown = play_show(nm);
+                s_cut_on_voice = false;
+                if (shown && esp_timer_get_time() - t0 > 1500000) { g_show[0] = 0; continue; }
+                if (shown) play(&s_loops[s_key], false);
+            }
             if (!g_show[0]) asked = spoke = 0;
-            else if (!asked) asked = now;
-            bool talking = audio_play_buffered_ms() > 0 && !s_sfx_on;   // the link state may lag on weak Wi-Fi: trust the speaker
+            else if (!asked || audio_speech_held()) asked = now;   // the answer is still coming: its show waits for it
+            bool talking = audio_play_buffered_ms() > 0 && !audio_speech_held() && !s_sfx_on;   // the link state may lag on weak Wi-Fi: trust the speaker
             if (asked && talking) spoke = now;
             if (!g_show[0] || talking) quiet_since = now;
             // after the announcement has been spoken (or 5 s without one)
@@ -979,7 +1074,7 @@ void app_main(void)
             if (!g_story_close || audio_play_buffered_ms() > 0) quiet = now;
             else if ((spoke && now - quiet > 2500000) || now - asked > 20000000) { g_story = false; g_story_close = false; }
         }
-        if (g_ringing && !g_sleep && play_show_ex("alarme", false)) continue;   // a timer or alarm rings: the bell
+        if (g_ringing && !g_sleep && audio_play_buffered_ms() == 0 && !audio_answer_open() && play_show_ex("alarme", false)) continue;   // (after his sentence)   // a timer or alarm rings: the bell
         {   // midnight on New Year's Eve: confetti, whatever the hour
             static bool done;
             time_t t = time(NULL);
@@ -991,7 +1086,48 @@ void app_main(void)
                 if (play_show("nouvelan")) continue;
             }
         }
+        audio_set_hold_lead_s(g_game ? 4 : 6);   // in a game the turns are short: a shorter wait before he speaks
         int c = wanted_cat();
+        {   // a game turn being worked out: a soft thinking tune once, instead of silence (the mic is off
+            // while an answer is held; it plays under the voice and fades as soon as the voice starts)
+            static int64_t since;
+            static bool played;
+            if (s_reacted) { played = true; s_reacted = false; }   // after a bravo or a pout: their sound is enough
+            int64_t now = esp_timer_get_time();
+            if (c != CAT_THINK || !g_game) { since = 0; played = false; }
+            else if (!since) since = now;
+            else if (!played && now - since > 1200000 && !s_sfx_on && !g_bravo && !g_rate) { played = true; sfx_play_ex("reflech", true); }
+        }
+        {   // no Wi-Fi: "Je ne peux pas me connecter à Internet. Tu dois configurer mon Wi-Fi.", then the bubble
+            static int64_t asked;
+            int64_t now = esp_timer_get_time();
+            if (!net_portal_wants_phrase()) asked = 0;
+            else if (!asked) {
+                asked = now;
+                s_next_voice = true;
+                sfx_play_ex(net_lang_en() ? "venet" : "vfnet", true);
+            } else if ((!s_sfx_on && now - asked > 500000) || now - asked > 8000000) net_portal_bubble();
+        }
+        {   // his recorded phrases fill the waits: after a quiz reaction, and when an answer is slow to come
+            // (the agent searching the web, a slow Wi-Fi): once per wait, and never over his voice
+            static int64_t wait_since, said_t;
+            static bool filled;
+            int64_t now = esp_timer_get_time();
+            int64_t heard = audio_voice_out_us();
+            bool voice_now = heard && now - heard < 700000;
+            bool waiting = net_session_active() && !voice_now && !g_ringing &&
+                           (audio_speech_held() || g_link_state == LINK_THINKING ||
+                            (g_link_state == LINK_SPEAKING && audio_play_buffered_ms() == 0 && audio_answer_open()));
+            if (!waiting) { wait_since = 0; filled = false; if (voice_now && !s_sfx_voice) s_react_phrase = 0; }
+            else if (!wait_since) wait_since = now;
+            if (waiting && !s_sfx_on && s_react_phrase) {
+                phrase_play(s_react_phrase);
+                s_react_phrase = 0; filled = true; said_t = now;
+            } else if (waiting && !filled && !s_sfx_on && !g_show[0] && now - wait_since > 3000000 && now - said_t > 4000000) {   // (a mime fills it already)
+                phrase_play('w');
+                filled = true; said_t = now;
+            }
+        }
         {   // now and then at rest, a little surprise from the card
             // on USB-C: every 1 to 3 min, for ever; on battery: one or two in the 3 min before sleeping
             static int64_t next_surprise, seen_act;
@@ -1005,7 +1141,8 @@ void app_main(void)
                 int64_t first = act + (usb ? 60 : 40 + esp_random() % 20) * 1000000LL;
                 if (!next_surprise || next_surprise > first || !usb) next_surprise = first;
             }
-            if (c == CAT_IDLE && s_cats == &s_flash_cats && !net_session_active() && !g_sleep && now > next_surprise &&
+            if (c == CAT_IDLE && s_cats == &s_flash_cats && !net_session_active() && !g_sleep && !g_game && !g_story &&
+                !g_ringing && !s_sfx_on && audio_play_buffered_ms() == 0 && now > next_surprise &&
                 (usb || since_act < 2)) {
                 since_act++;
                 next_surprise = now + (usb ? 60 + esp_random() % 120 : 55 + esp_random() % 25) * 1000000LL;
@@ -1016,15 +1153,32 @@ void app_main(void)
                 } else if (play_extra(false)) continue;
             }
         }
+        {   // how far the mouth is from the voice (USB log "sync:")
+            static int last_c = -1;
+            if ((c == CAT_SPEAK) != (last_c == CAT_SPEAK))
+                ESP_LOGI(TAG, "sync: mouth %s at %lld ms (voice last out %lld ms before)", c == CAT_SPEAK ? "on" : "off",
+                         esp_timer_get_time() / 1000, (esp_timer_get_time() - audio_voice_out_us()) / 1000);
+            last_c = c;
+        }
         s_cur_cat = c;
         int li = s_cats->loop_of[c][turn % s_cats->nloop_of[c]];
+        if (g_bravo || g_rate) {   // a quiz answer: its little sound starts with the animation
+            sfx_stop();
+            sfx_play_ex(g_bravo ? "bravo" : "rate", true);
+            s_reacted = true;
+            s_react_phrase = g_bravo ? 'b' : 'r';   // "Bravo !" / "Raté !" once the animation is over
+        }
         if (g_bravo) {
             g_bravo = false;
             int b = s_cats->bravo2 >= 0 && esp_random() % 2 ? s_cats->bravo2 : s_cats->bravo;
             if (b >= 0) { li = b; s_cur_cat = -2; }
         }
         if (g_rate) { g_rate = false; if (s_cats->rate >= 0) { li = s_cats->rate; s_cur_cat = -2; } }
-        if (!play(&s_loops[li], true)) {
+        bool react = s_cur_cat == -2;   // a bravo or a pout: gives way to his voice if it comes during it
+        if (react) { s_cut_on_voice = true; s_cut_after = esp_timer_get_time(); }
+        bool whole = play(&s_loops[li], true);
+        s_cut_on_voice = false;
+        if (!whole) {
             // cut mid-loop: the screen is not on the neutral pose, redraw it before the next delta loop
             s_cur_cat = -2;   // keep the short log, no cutting during the key frame
             play(&s_loops[s_key], false);

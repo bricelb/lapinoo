@@ -350,7 +350,7 @@ static void icon(uint16_t *fb, int stride, int id, int cx, int cy)
         }
 }
 
-#define FW_VERSION "0.3 beta"
+#define FW_VERSION "2.2 beta"
 #define BTN_R 34
 typedef struct { int cx, cy, r, id; } btn_t;
 static btn_t s_btn[6];

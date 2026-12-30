@@ -71,7 +71,8 @@ TOOLS = [
                                           "neige, vent (vent fort), froid (gel, sous 3 °C sans précipitations), chaud (au-dessus de 27 °C), "
                                           "giboulee (averses et éclaircies)"}}, ["temps"]),
     client_tool("mode_histoire", "Affiche Lapinou avec son grand livre d'histoires (lunettes sur le nez) ou revient au bureau. "
-                "actif=true au début d'une histoire (courte ou en épisodes), actif=false quand elle est finie.",
+                "actif=true juste avant de raconter une histoire (courte ou en épisodes) ; raconte-la ensuite en entier à voix haute "
+                "dans la même réponse. actif=false seulement après l'avoir racontée, quand on passe à autre chose.",
                 {"actif": {"type": "boolean", "description": "true pour l'histoire, false pour revenir au bureau"}}, ["actif"]),
     client_tool("rate", "Lapinou fait une petite moue compatissante puis encourage : appelle-le quand OWNER_NAME se trompe à un jeu, juste avant de donner la bonne réponse."),
     client_tool("bravo", "Lapinou secoue son hochet de joie : appelle-le quand OWNER_NAME donne une bonne réponse à un jeu, juste avant de le féliciter."),
@@ -178,7 +179,9 @@ new_rule = ("- Tu contrôles la montre avec tes outils (volume, sommeil, heure, 
             "Un message [System] en anglais en début de conversation veut dire qu'elle parle anglais. "
             + ("Zoetropes : pour un cadre photo, appelle zoetrope ; dis ensuite en une phrase ce qui a été envoyé, sans détailler. " if ZOE else "") +
             "Au début d'un jeu, appelle mode_jeu avec actif=true (sans le dire), et actif=false quand le jeu est fini ; "
-            "pour une histoire, mode_histoire de la même façon. "
+            "pour une histoire, appelle mode_histoire avec actif=true, puis raconte vraiment toute l'histoire à voix haute "
+            "(jamais seulement « voilà, c'était l'histoire de… »). N'appelle jamais actif=false dans la même réponse que actif=true : "
+            "le livre reste ouvert pendant que tu racontes, et tu ne le refermes qu'à la réponse suivante, quand on passe à autre chose. "
             "À chaque bonne réponse, appelle bravo avant de féliciter ; à chaque erreur, appelle rate avant de donner la réponse. "
             "Météo : sans lieu précisé, c'est {ville} ; cherche le bulletin du jour (web_search), donne-le en une ou deux phrases "
             "et appelle meteo avec le temps dominant. "

@@ -12,6 +12,7 @@
 #include "freertos/queue.h"
 #include "freertos/idf_additions.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_wifi.h"
 #include "esp_http_server.h"
 #include "esp_mac.h"
@@ -31,17 +32,27 @@ int batt_mv(void), batt_pct(void), batt_ma(void);   // main.c (BQ27220 gauge)
 #include "esp_websocket_client.h"
 #include "cJSON.h"
 #include "audio.h"
+#include "adpcm.h"
 #include "net.h"
 #include "tools.h"
 
 static const char *TAG = "net";
+// a number drawn at start-up: the relay resumes a conversation only for the same run of the watch
+static uint32_t boot_id(void)
+{
+    static uint32_t id;
+    if (!id) id = esp_random() | 1;
+    return id;
+}
 
 #define FRAME_BYTES 640
 
 volatile int g_link_state = LINK_OFFLINE;
 static esp_websocket_client_handle_t s_ws;
 static volatile bool s_ws_up;
-static QueueHandle_t s_up;   // uplink frames
+static QueueHandle_t s_up;   // pieces of sentences waiting to be sent
+static int64_t s_mic_t0;
+static int s_st_gap_max, s_st_gaps, s_st_up_max;
 static char *s_headers;
 static volatile uint32_t s_rx_audio;
 static volatile int64_t s_last_activity;   // last real speech (either side)
@@ -60,47 +71,118 @@ static char *cfg_str(nvs_handle_t h, const char *key)
 }
 
 // ---------------------------------------------------------------- uplink
+// Sentences: the watch listens for a sentence (it starts when the voice is loud for 60 ms and ends after
+// 600 ms of quiet) and sends it in pieces while it is being said, then a "sentence_end" message. The relay
+// keeps the pieces and gives the agent the whole sentence at once, so a Wi-Fi stall only delays it, never
+// cuts it in the middle, and most of it is already on the NAS when the user stops talking. Nothing is
+// recorded while Lapinou speaks: he never hears himself (a short press on BOOT stops him, see session_task).
+#define SR_UP 16000
+#define FRAME_SAMPLES_UP (FRAME_BYTES / 2)
+#define UTT_MAX (SR_UP * 15)        // 15 s per sentence
+#define PRE_FRAMES 15               // 300 ms kept before the start
+#define START_RMS 250
+#define START_FRAMES 3
+#define END_RMS 150
+#define END_FRAMES 30               // 600 ms of quiet ends the sentence
+#define PIECE_FRAMES 16             // 320 ms per piece sent while talking
+#define MIN_VOICE_FRAMES 6          // shorter is a knock, not speech
+#define ECHO_TAIL_US 500000         // after Lapinou has spoken, the room still rings a little
+enum { PIECE, PIECE_END, PIECE_CANCEL };
+typedef struct { int16_t *pcm; int samples; int kind; } utt_t;
+static int16_t *s_utt_buf[3];       // sentences rotate: a piece of the previous one may still be in the queue
+static volatile int s_up_drops;
+
+static void up_piece(int16_t *pcm, int samples, int kind)
+{
+    utt_t u = {pcm, samples, kind};
+    if (xQueueSend(s_up, &u, 0) != pdTRUE) s_up_drops++;
+}
+
+static volatile bool s_mic_rec;   // the user is speaking (a sentence is being recorded)
+bool net_user_talking(void) { return s_mic_rec; }
+int64_t net_sentence_end_us(void) { return s_mic_t0; }
+
 static void on_mic_frame(const int16_t *pcm, int samples)
 {
-    if (!s_ws_up) return;
-    {   // the user talking (echo-cancelled mic, nothing playing) keeps the conversation open, like the agent's speech
-        static int loud;
-        int64_t e = 0;
-        for (int i = 0; i < samples; i++) e += (int32_t)pcm[i] * pcm[i];
-        if (audio_play_buffered_ms() == 0 && e / samples > 600 * 600) { if (++loud >= 5) s_last_activity = esp_timer_get_time(); }
-        else loud = 0;
+    static int16_t *pre;            // last PRE_FRAMES frames
+    static int pre_pos, loud, quiet, voice, cur, len, sent;
+    static bool rec;
+    static int64_t spoke_t;
+    if (!pre) pre = heap_caps_malloc(PRE_FRAMES * FRAME_BYTES, MALLOC_CAP_SPIRAM);
+    s_mic_rec = rec;
+    if (!s_ws_up || !pre || !s_utt_buf[2]) { rec = false; loud = 0; return; }
+    int64_t now = esp_timer_get_time();
+    if (audio_play_buffered_ms() > 0 || audio_sfx_buffered_ms() > 0 || audio_answer_open()) spoke_t = now;   // speech, a sound, or an answer not over
+    if (now - spoke_t < ECHO_TAIL_US) {   // Lapinou is talking
+        if (rec) { rec = false; up_piece(NULL, 0, PIECE_CANCEL); cur = (cur + 1) % 3; }
+        loud = 0;
+        return;
     }
-    static uint8_t tmp[FRAME_BYTES];
-    memcpy(tmp, pcm, FRAME_BYTES);
-    xQueueSend(s_up, tmp, 0);   // drop if the link is congested
+    int64_t e = 0;
+    for (int i = 0; i < samples; i++) e += (int32_t)pcm[i] * pcm[i];
+    int rms2 = e / samples;
+    if (!rec) {
+        memcpy(pre + pre_pos * FRAME_SAMPLES_UP, pcm, FRAME_BYTES);
+        pre_pos = (pre_pos + 1) % PRE_FRAMES;
+        loud = rms2 > START_RMS * START_RMS ? loud + 1 : 0;
+        if (loud < START_FRAMES) return;
+        rec = true; quiet = 0; voice = loud; len = sent = 0; loud = 0;
+        for (int k = 0; k < PRE_FRAMES; k++) {   // the start of the word is in the pre-roll
+            memcpy(s_utt_buf[cur] + len, pre + ((pre_pos + k) % PRE_FRAMES) * FRAME_SAMPLES_UP, FRAME_BYTES);
+            len += FRAME_SAMPLES_UP;
+        }
+        s_last_activity = now;
+        ESP_LOGI(TAG, "mic: sentence starts");
+        return;
+    }
+    memcpy(s_utt_buf[cur] + len, pcm, FRAME_BYTES);
+    len += FRAME_SAMPLES_UP;
+    if (rms2 > END_RMS * END_RMS) { quiet = 0; voice++; s_last_activity = now; } else quiet++;
+    bool done = quiet >= END_FRAMES || len + FRAME_SAMPLES_UP > UTT_MAX;
+    if (!done) {
+        if (len - sent >= PIECE_FRAMES * FRAME_SAMPLES_UP) { up_piece(s_utt_buf[cur] + sent, len - sent, PIECE); sent = len; }
+        return;
+    }
+    rec = false;
+    s_mic_t0 = now;   // the sentence ended
+    if (voice < MIN_VOICE_FRAMES) up_piece(NULL, 0, PIECE_CANCEL);
+    else {
+        up_piece(s_utt_buf[cur] + sent, len - sent, PIECE_END);
+        ESP_LOGI(TAG, "mic: sentence of %d ms ends", len * 1000 / SR_UP);
+    }
+    cur = (cur + 1) % 3;
+}
+
+static void uplink_task(void *arg)
+{
+    uint8_t *z = heap_caps_malloc(ADPCM_HDR + UTT_MAX / 2, MALLOC_CAP_SPIRAM);
+    utt_t u;
+    adpcm_state_t enc = {0};
+    for (;;) {
+        xQueueReceive(s_up, &u, portMAX_DELAY);
+        if (s_up_drops) { ESP_LOGW(TAG, "uplink: %d piece(s) dropped (queue full)", s_up_drops); s_up_drops = 0; }
+        if (!s_ws_up || !esp_websocket_client_is_connected(s_ws)) continue;
+        int64_t t0 = esp_timer_get_time();
+        int r = 0;
+        if (u.samples >= 2) {
+            int len = adpcm_encode(&enc, u.pcm, u.samples & ~1, z);
+            r = esp_websocket_client_send_bin(s_ws, (const char *)z, len, pdMS_TO_TICKS(20000));
+        }
+        if (r >= 0 && u.kind != PIECE) {
+            const char *js = u.kind == PIECE_END ? "{\"type\":\"sentence_end\"}" : "{\"type\":\"sentence_cancel\"}";
+            r = esp_websocket_client_send_text(s_ws, js, strlen(js), pdMS_TO_TICKS(20000));
+        }
+        int dt = (int)((esp_timer_get_time() - t0) / 1000);
+        if (dt > s_st_up_max) s_st_up_max = dt;
+        if (r < 0) ESP_LOGW(TAG, "uplink: send failed after %d ms", dt);
+        else if (u.kind == PIECE_END)
+            ESP_LOGI(TAG, "uplink: sentence on the relay %d ms after it ended", (int)((esp_timer_get_time() - s_mic_t0) / 1000));
+    }
 }
 
 // link quality for the current conversation, sent to the relay every 10 s (bench without the USB cable)
-static int s_st_gap_max, s_st_gaps, s_st_up_max;
 static int s_moves, s_roams;   // since boot
 static unsigned s_st_ur0;
-
-#define UP_BATCH 4   // 80 ms per WebSocket message: fewer, larger writes
-static void uplink_task(void *arg)
-{
-    uint8_t *f = heap_caps_malloc(FRAME_BYTES * UP_BATCH, MALLOC_CAP_SPIRAM);
-    int n = 0, drops = 0;
-    for (;;) {
-        xQueueReceive(s_up, f + n * FRAME_BYTES, portMAX_DELAY);
-        if (++n < UP_BATCH) continue;
-        n = 0;
-        if (s_ws_up && esp_websocket_client_is_connected(s_ws)) {
-            int64_t t0 = esp_timer_get_time();
-            if (esp_websocket_client_send_bin(s_ws, (const char *)f, FRAME_BYTES * UP_BATCH, pdMS_TO_TICKS(5000)) < 0 && drops++ < 5)
-                ESP_LOGW(TAG, "uplink send failed");
-            int64_t dt = esp_timer_get_time() - t0;
-            static int64_t mx, sum; static int cnt;
-            sum += dt; if (dt > mx) mx = dt;
-            if (dt / 1000 > s_st_up_max) s_st_up_max = dt / 1000;
-            if (++cnt == 60) { ESP_LOGI(TAG, "uplink send avg %.1f ms max %.1f ms", sum / 1000.0 / cnt, mx / 1000.0); mx = sum = 0; cnt = 0; }
-        }
-    }
-}
 
 // ---------------------------------------------------------------- downlink
 static void send_ring_text(void)
@@ -112,6 +194,29 @@ static void send_ring_text(void)
     char *js = cJSON_PrintUnformatted(o);
     esp_websocket_client_send_text(s_ws, js, strlen(js), pdMS_TO_TICKS(1000));
     free(js); cJSON_Delete(o);
+}
+
+// the language he speaks now, from his last sentence: his recorded phrases are in the same one
+static volatile bool s_lang_en;
+bool net_lang_en(void)
+{
+    static bool loaded;
+    if (!loaded) {
+        loaded = true;
+        nvs_handle_t h;
+        uint8_t v;
+        if (nvs_open("ui", NVS_READONLY, &h) == ESP_OK) { if (nvs_get_u8(h, "lang_en", &v) == ESP_OK) s_lang_en = v; nvs_close(h); }
+    }
+    return s_lang_en;
+}
+static bool looks_english(const char *t)
+{
+    static const char *const fr[] = {" le ", " la ", " les ", " tu ", " je ", " est ", " pas ", "c'est", " un ", " une ", " et ", "é", "è", "à", "ç", "ê"};
+    static const char *const en[] = {" the ", " you ", " is ", " it's", " and ", " a ", " to ", " of ", " that ", " what ", "I'm", " are "};
+    int f = 0, e = 0;
+    for (size_t i = 0; i < sizeof(fr) / sizeof(fr[0]); i++) if (strstr(t, fr[i])) f++;
+    for (size_t i = 0; i < sizeof(en) / sizeof(en[0]); i++) if (strstr(t, en[i])) e++;
+    return e > f;
 }
 
 static void on_json(const char *txt, int len)
@@ -134,12 +239,22 @@ static void on_json(const char *txt, int len)
         g_activity = v && !strcmp(v, "read") ? ACTIVITY_READ : v && (!strcmp(v, "act") || !strcmp(v, "zoe")) ? ACTIVITY_ACT : ACTIVITY_NONE;
         g_activity_t = esp_timer_get_time();
         if (v && !strcmp(v, "zoe")) g_zoe_t = g_activity_t;   // Zoetropes: painting at the easel
+    } else if (!strcmp(type, "audio_end")) {   // the whole answer is here: play it
+        audio_speech_release();
     } else if (!strcmp(type, "interrupt")) {
         audio_play_flush();
         ESP_LOGI(TAG, "interrupt: playback flushed");
     } else if (!strcmp(type, "user_text") || !strcmp(type, "agent_text")) {
         const char *t = cJSON_GetStringValue(cJSON_GetObjectItem(m, "text"));
         ESP_LOGI(TAG, "%s: %s", type[0] == 'u' ? "you" : "agent", t ? t : "");
+        if (t && type[0] == 'a' && strlen(t) > 12) {
+            bool en = looks_english(t);
+            if (en != s_lang_en) {   // kept: offline (no Wi-Fi yet), he speaks the language he last spoke
+                s_lang_en = en;
+                nvs_handle_t h;
+                if (nvs_open("ui", NVS_READWRITE, &h) == ESP_OK) { nvs_set_u8(h, "lang_en", en); nvs_commit(h); nvs_close(h); }
+            }
+        }
         if (t && strcmp(t, "...")) s_last_activity = esp_timer_get_time();
     } else if (!strcmp(type, "ready")) {
         ESP_LOGI(TAG, "conversation ready");
@@ -188,8 +303,8 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         ESP_LOGI(TAG, "relay connected (TCP_NODELAY on %d socket%s)", nd, nd == 1 ? "" : "s");
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
-        char hello[96];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"avatar-fw 0.1\",\"rssi\":%d}", ap.rssi);
+        char hello[160];
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 2.2\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"boot\":%u,\"rssi\":%d}", (unsigned)boot_id(), ap.rssi);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;
         s_ws_up = true;
@@ -207,8 +322,21 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         break;
     case WEBSOCKET_EVENT_DATA:
         if (d->op_code == 0x2 || (d->op_code == 0x0 && !txt)) {          // binary (or its continuation)
-            audio_play_write(d->data_ptr, d->data_len);
-            s_rx_audio += d->data_len;
+            {   // ADPCM blocks: the header opens each message, continuations go on with the same state
+                static adpcm_state_t dec;
+                static int16_t *pcm;   // PSRAM: internal RAM is scarce
+                if (!pcm) pcm = heap_caps_malloc(2 * 1024 * 2, MALLOC_CAP_SPIRAM);
+                const uint8_t *p = (const uint8_t *)d->data_ptr;
+                int len = d->data_len;
+                if (d->payload_offset == 0 && len >= ADPCM_HDR) { adpcm_block_start(&dec, p); p += ADPCM_HDR; len -= ADPCM_HDR; }
+                while (len > 0) {
+                    int k = len > 1024 ? 1024 : len;
+                    adpcm_decode(&dec, p, k, pcm);
+                    audio_speech_write(pcm, k * 4);
+                    s_rx_audio += k * 4;
+                    p += k; len -= k;
+                }
+            }
             s_last_activity = esp_timer_get_time();
             {   // downlink jitter: gaps between speech packets while the agent is talking
                 static int64_t last; int64_t now = esp_timer_get_time();
@@ -545,6 +673,9 @@ static void dns_task(void *arg)
     }
 }
 
+static volatile bool s_portal_say;
+static bool s_test_say;   // USB "portalsay": the setup network as with no Wi-Fi (phrase, then bubble), staying online   // the setup network is open: his "can't connect" phrase comes first
+
 static void portal_open(bool keep_sta)
 {
     if (s_portal) return;
@@ -577,13 +708,23 @@ static void portal_open(bool keep_sta)
         }
         xTaskCreatePinnedToCore(dns_task, "dns", 3072, NULL, 3, NULL, 0);
     }
+    // no Wi-Fi it can join: he says so first ("I can't connect to the Internet..."), then the bubble shows
+    // how to reach his setup network; opened from the settings, the bubble shows at once
+    if (keep_sta && !s_test_say) net_portal_bubble(); else s_portal_say = true;
+    s_test_say = false;
+    ESP_LOGI(TAG, "setup: network %s open, page at http://192.168.4.1", s_ap_name);
+}
+
+void net_portal_bubble(void)
+{
     static char l2[48];
     snprintf(l2, sizeof(l2), "Join Wifi |%s", s_ap_name);
     static const char *lines[3];
     lines[0] = "To connect to your Wifi :"; lines[1] = l2; lines[2] = "Open |http://192.168.4.1";
-    ui_bubble_set(lines, 3);
-    ESP_LOGI(TAG, "setup: network %s open, page at http://192.168.4.1", s_ap_name);
+    s_portal_say = false;
+    if (s_portal) ui_bubble_set(lines, 3);
 }
+bool net_portal_wants_phrase(void) { return s_portal_say; }
 
 static void portal_start(void) { portal_open(false); }
 bool net_portal_active(void) { return s_portal; }
@@ -687,8 +828,11 @@ static void session_close(const char *why)
     s_session = false;
     s_ws_up = false;
     ESP_LOGI(TAG, "session: close (%s)", why);
+    // a goodbye, so the relay closes the conversation now instead of keeping it for a Wi-Fi drop
+    if (esp_websocket_client_is_connected(s_ws)) esp_websocket_client_send_text(s_ws, "{\"type\":\"bye\"}", 14, pdMS_TO_TICKS(500));
     esp_websocket_client_stop(s_ws);
     audio_play_flush();
+    xQueueReset(s_up);   // voice not sent yet belongs to this conversation
     g_link_state = LINK_OFFLINE;
     audio_cue(false);
     s_last_activity = esp_timer_get_time();   // the 3 min before sleeping start now
@@ -715,6 +859,8 @@ void net_wake(void)
     if (s_wifi_off) {
         s_wifi_off = false;
         esp_wifi_start();
+        esp_wifi_set_ps(WIFI_PS_NONE);
+        esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
         wifi_begin();   // fresh join: the strongest known network in range, or the setup network
         ESP_LOGI(TAG, "wifi on (awake)");
     }
@@ -779,6 +925,12 @@ static void session_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(300));
         } else if (prev == 1 && lvl == 0) {   // pressed
             if (g_sleep) g_wake_req = true;
+            else if (s_session && (audio_play_buffered_ms() > 0 || audio_speech_held())) {   // Lapinou talks: stop him
+                audio_play_flush();
+                const char *js = "{\"type\":\"stop_speaking\"}";
+                esp_websocket_client_send_text(s_ws, js, strlen(js), pdMS_TO_TICKS(500));
+                ESP_LOGI(TAG, "button: speech stopped, listening");
+            }
             else if (s_session) session_close("button"); else session_open();
             vTaskDelay(pdMS_TO_TICKS(300));   // debounce
         }
@@ -791,10 +943,26 @@ static void session_task(void *arg)
             int64_t now = esp_timer_get_time();
             bool moved = motion_moved_and_settled();
             if (moved) s_moves++;
-            if (!s_session && !g_ringing && (moved || now - last_roam > 300000000)) {
-                wifi_ap_record_t ap;
-                if (moved || (esp_wifi_sta_get_ap_info(&ap) == ESP_OK && ap.rssi < -75)) roam_check(moved ? "moved" : "weak signal");
+            // a weak access point (a far one picked at start-up, -80 dBm and below) is checked every
+            // minute, the first time 20 s after start-up; a good one every 5 min
+            static bool first = true;
+            wifi_ap_record_t ap;
+            bool weak = esp_wifi_sta_get_ap_info(&ap) == ESP_OK && ap.rssi < -75;
+            if (!s_session && !g_ringing && (moved || (first && now > 20000000) || now - last_roam > (weak ? 60000000 : 300000000))) {
+                if (moved || weak) roam_check(moved ? "moved" : "weak signal");
                 last_roam = now;
+                first = false;
+            }
+        }
+        {   // while an answer is held or playing, tell the relay how much is queued: it paces long answers
+            static int64_t last_buf;
+            int64_t now = esp_timer_get_time();
+            int ms = audio_play_buffered_ms();
+            if (s_session && s_ws_up && (ms > 0 || audio_speech_held()) && now - last_buf > 1000000) {
+                last_buf = now;
+                char js[48];
+                int n = snprintf(js, sizeof(js), "{\"type\":\"buf\",\"ms\":%d}", ms);
+                esp_websocket_client_send_text(s_ws, js, n, pdMS_TO_TICKS(100));
             }
         }
         {
@@ -821,9 +989,10 @@ static void session_task(void *arg)
             session_close("sleep requested");
             continue;
         }
+        // the relay is out of reach (Wi-Fi drop): it keeps the conversation 60 s, so do not close it meanwhile
         if (s_session && audio_play_buffered_ms() == 0 && g_link_state != LINK_THINKING &&
-            esp_timer_get_time() - s_last_activity > SESSION_IDLE_S * 1000000LL)
-            session_close("silence");
+            esp_timer_get_time() - s_last_activity > (SESSION_IDLE_S + (s_ws_up ? 0 : 60)) * 1000000LL)
+            session_close(s_ws_up ? "silence" : "relay out of reach");
     }
 }
 
@@ -892,10 +1061,16 @@ static void console_task(void *arg)
         }
         if (n == 6 && !strncmp(line, "portal", 6)) {   // test: open the setup network, staying on the home one
             portal_open(true);
+        } else if (n == 9 && !strncmp(line, "portalsay", 9)) {
+            s_test_say = true;
+            portal_open(true);
         } else if (n > 4 && !strncmp(line, "tap ", 4)) {   // test: a tap at x y
             line[n] = 0;
             int x, y;
             if (sscanf(line + 4, "%d %d", &x, &y) == 2) ui_fake_tap(x, y);
+        } else if (n == 4 && !strncmp(line, "batt", 4)) {   // the battery gauge's raw registers
+            extern void batt_dump(void);
+            batt_dump();
         } else if (n == 9 && !strncmp(line, "wifireset", 9)) {   // forget the networks added from the setup page
             xTaskCreatePinnedToCore(wifireset_task, "wifireset", 3072, NULL, 3, NULL, 0);   // flash write: not from a PSRAM stack
         } else if (n == 1 && line[0] == 'b') {
@@ -947,6 +1122,7 @@ void net_start(void)
     ESP_LOGI(TAG, "wifi: %d known network(s)", s_nnets);
     esp_wifi_set_ps(WIFI_PS_NONE);   // low latency audio
     ESP_ERROR_CHECK(esp_wifi_start());
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);   // 20 MHz: sturdier than 40 MHz on a crowded 2.4 GHz band
     wifi_begin();
 
     size_t hl = 64 + strlen(token) + (cf_id ? strlen(cf_id) : 0) + (cf_secret ? strlen(cf_secret) : 0);
@@ -968,7 +1144,8 @@ void net_start(void)
     s_ws = esp_websocket_client_init(&wcfg);
     esp_websocket_register_events(s_ws, WEBSOCKET_EVENT_ANY, ws_event, NULL);
 
-    s_up = xQueueCreateWithCaps(25, FRAME_BYTES, MALLOC_CAP_SPIRAM);   // internal RAM is scarce
+    s_up = xQueueCreateWithCaps(64, sizeof(utt_t), MALLOC_CAP_SPIRAM);   // internal RAM is scarce
+    for (int i = 0; i < 3; i++) s_utt_buf[i] = heap_caps_malloc(UTT_MAX * 2, MALLOC_CAP_SPIRAM);
     xTaskCreatePinnedToCore(uplink_task, "uplink", 4096, NULL, 6, NULL, 0);
     xTaskCreatePinnedToCoreWithCaps(session_task, "session", 6144, NULL, 5, NULL, 0, MALLOC_CAP_SPIRAM);   // stacks in PSRAM: internal RAM is for Wi-Fi and TLS
     tools_init();

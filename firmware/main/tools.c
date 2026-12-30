@@ -32,6 +32,7 @@ volatile bool g_game, g_bravo, g_story, g_rate, g_story_close;
 volatile int64_t g_settings_t;
 volatile int64_t g_zoe_t;
 char g_show[12];
+volatile bool g_show_early;   // the show may play while its answer comes in (the weather)
 char g_ring_text[160];        // what the agent should announce when an alarm rings
 volatile bool g_ring_pending;
 volatile bool g_ringing, g_ring_ack;
@@ -114,7 +115,8 @@ bool tools_run(const char *name, cJSON *p, char *res, size_t n)
         for (; *v && k < sizeof(g_show) - 1; v++)
             if (*v >= 'a' && *v <= 'z') g_show[k++] = *v;
         g_show[k] = 0;
-        snprintf(res, n, "Lapinou mimera le temps (%s) juste après ta phrase", g_show);
+        g_show_early = true;
+        snprintf(res, n, "Lapinou mime le temps (%s) pendant que tu donnes la météo : dis-la maintenant, en une ou deux phrases", g_show);
         return true;
     }
     if (!strcmp(name, "spectacle")) {
@@ -132,9 +134,11 @@ bool tools_run(const char *name, cJSON *p, char *res, size_t n)
         snprintf(res, n, "Lapinou secoue son hochet de joie");
         return true;
     }
-    g_activity = ACTIVITY_ACT;   // a watch setting: the rabbit works its levers and knobs
-    g_activity_t = esp_timer_get_time();
-    if (strcmp(name, "go_to_sleep")) g_settings_t = g_activity_t;
+    if (strcmp(name, "get_time")) {   // a watch setting: the rabbit works its levers and knobs
+        g_activity = ACTIVITY_ACT;    // (not for the time: the agent often looks it up for a date, the weather...)
+        g_activity_t = esp_timer_get_time();
+        if (strcmp(name, "go_to_sleep")) g_settings_t = g_activity_t;
+    }
     if (!strcmp(name, "set_volume")) {
         const char *lv = str_param(p, "level");
         int idx = -1;
@@ -249,10 +253,10 @@ static void ring(const alarm_t *a)
     int64_t t_end = esp_timer_get_time() + 60000000LL;
     while (!g_ring_ack && esp_timer_get_time() < t_end) {
         audio_melody();
-        while (!g_ring_ack && audio_play_buffered_ms() > 0) vTaskDelay(pdMS_TO_TICKS(100));
+        while (!g_ring_ack && audio_sfx_buffered_ms() > 0) vTaskDelay(pdMS_TO_TICKS(100));
         for (int i = 0; i < 8 && !g_ring_ack; i++) vTaskDelay(pdMS_TO_TICKS(100));   // short pause between rings
     }
-    audio_play_flush();
+    audio_sfx_flush();
     g_ringing = false;
     ESP_LOGI(TAG, "ring stopped (%s)", g_ring_ack ? "acknowledged" : "60 s");
     g_ring_pending = true;

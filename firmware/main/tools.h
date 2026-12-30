@@ -10,6 +10,7 @@ extern volatile int64_t g_activity_t;    // esp_timer time it started
 extern volatile bool g_game, g_bravo, g_story, g_rate, g_story_close;
 extern volatile int64_t g_settings_t;
 extern volatile int64_t g_zoe_t;
+extern volatile bool g_show_early;     // that show may play while its answer comes in (the weather)
 extern char g_show[12];               // agent's spectacle tool: a little show from the card, once the answer is spoken       // relay's zoetrope tool ran: the painter scene  // last watch setting / watch info tool: shows the levers-and-knobs scene    // game scene (rattle) / play the "bravo" loop once     // agent asked to sleep (go_to_sleep)
 extern char g_ring_text[160];
 extern volatile bool g_ring_pending;

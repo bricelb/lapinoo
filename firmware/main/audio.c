@@ -25,10 +25,25 @@ static const char *TAG = "audio";
 #define SPK_CH 4   // TX and RX share BCLK/WS: keep the same 4-slot TDM frame on both
 
 static esp_codec_dev_handle_t s_spk, s_mic;
-#define RING_SAMPLES (SR * 30)   // 30 s of speech buffered (the agent streams faster than real time)
+#define RING_SAMPLES (SR * 90)   // 90 s (2.9 MB of PSRAM): a whole answer is received before it is played
 static int16_t *s_ring;
 static volatile uint32_t s_rd, s_wr;   // sample counters, free-running
 static SemaphoreHandle_t s_ring_mx;
+
+// Speech from the relay is held until the whole answer has arrived, then played in one go: on a choppy
+// Wi-Fi link the answer comes later but plays smoothly. The hold starts when speech arrives on an empty
+// buffer and ends on audio_speech_release() (the relay's "audio_end"), after HOLD_QUIET_US without new
+// speech (a lost "audio_end"), or once HOLD_MAX_SAMPLES are queued: 10 s ahead covers the Wi-Fi stalls
+// seen (2-8 s), and the rest of a long answer keeps coming while it plays (the relay paces it to the room
+// left in the ring). A stall is not the end of an answer: the quiet fallback waits long enough for that.
+#define HOLD_QUIET_US 15000000   // only if "audio_end" never comes: a Wi-Fi stall of several seconds is not the end
+static volatile uint32_t s_hold_max = SR * 10;   // lead queued before a long answer starts (shorter in games)
+void audio_set_hold_lead_s(int s) { s_hold_max = SR * s; }
+#define HOLD_MAX_SAMPLES s_hold_max
+static volatile bool s_hold;
+static int64_t s_hold_t;   // when the hold started
+static volatile int64_t s_speech_t;   // last speech write
+static volatile uint32_t s_hold_from, s_speech_end;   // ring position where the held speech starts / ends
 
 int audio_play_write(const void *pcm, int bytes)
 {
@@ -44,10 +59,80 @@ int audio_play_write(const void *pcm, int bytes)
     return n * 2;
 }
 
+// Card sounds, cues and the alarm tune have their own small ring, mixed over the speech: stopping a sound
+// never touches the speech, and a held answer never holds a sound. A sound
+// it plays over fades out in 240 ms once the voice starts, so the voice never waits for a sound.
+#define FX_SAMPLES (SR * 2)
+static int16_t *s_fx;
+static volatile uint32_t s_fx_rd, s_fx_wr;
+
+int audio_sfx_write(const void *pcm, int bytes)
+{
+    const int16_t *p = pcm;
+    int n = bytes / 2;
+    if (!s_fx) return 0;
+    xSemaphoreTake(s_ring_mx, portMAX_DELAY);
+    uint32_t space = FX_SAMPLES - (s_fx_wr - s_fx_rd);
+    if (n > (int)space) n = space;
+    for (int i = 0; i < n; i++) s_fx[(s_fx_wr + i) % FX_SAMPLES] = p[i];
+    s_fx_wr += n;
+    xSemaphoreGive(s_ring_mx);
+    return n * 2;
+}
+
+void audio_sfx_flush(void)
+{
+    xSemaphoreTake(s_ring_mx, portMAX_DELAY);
+    s_fx_rd = s_fx_wr;
+    xSemaphoreGive(s_ring_mx);
+}
+
+int audio_sfx_buffered_ms(void) { return (int)((s_fx_wr - s_fx_rd) * 1000 / SR); }
+
+// an answer has started and its "audio_end" has not come yet: it is not over, even when the speaker has
+// run dry for a moment (a Wi-Fi stall in the middle of a question): the mic stays closed meanwhile
+static volatile bool s_answer_open;
+bool audio_answer_open(void) { return s_answer_open && esp_timer_get_time() - s_speech_t < 20000000; }
+
+int audio_speech_write(const void *pcm, int bytes)
+{
+    xSemaphoreTake(s_ring_mx, portMAX_DELAY);
+    if (!s_hold && (int32_t)(s_speech_end - s_rd) <= 0) {   // no speech left to play: a new answer starts
+        s_hold = true; s_hold_from = s_wr; s_hold_t = esp_timer_get_time();
+        ESP_LOGI(TAG, "speech: holding until the answer is complete");
+    }
+    s_speech_t = esp_timer_get_time();
+    s_answer_open = true;
+    xSemaphoreGive(s_ring_mx);
+    int r = audio_play_write(pcm, bytes);
+    s_speech_end = s_wr;
+    return r;
+}
+
+void audio_speech_release(void)
+{
+    if (s_hold) ESP_LOGI(TAG, "speech: answer complete, playing %d ms", audio_play_buffered_ms());
+    s_hold = false;
+    s_answer_open = false;
+}
+
+bool audio_speech_held(void) { return s_hold; }
+int audio_speech_held_ms(void) { return s_hold ? (int)((esp_timer_get_time() - s_hold_t) / 1000) : 0; }
+
+// when the speaker last sent out voice that can be heard (not the silence between sentences): the mouth
+// follows this, not the buffer, which fills seconds before the voice is heard
+static volatile int64_t s_voice_out_t;
+static volatile bool s_fx_voice;   // the sound ring holds one of his recorded phrases
+void audio_sfx_set_voice(bool v) { s_fx_voice = v; }
+int64_t audio_voice_out_us(void) { return s_voice_out_t; }
+
 void audio_play_flush(void)
 {
     xSemaphoreTake(s_ring_mx, portMAX_DELAY);
     s_rd = s_wr;
+    s_speech_end = s_wr;
+    s_hold = false;
+    s_answer_open = false;
     xSemaphoreGive(s_ring_mx);
 }
 
@@ -63,7 +148,11 @@ static void tone(const int *notes, int count, int ms, float amp)
             float env = i < 160 ? i / 160.0f : (n - i < 480 ? (n - i) / 480.0f : 1.0f);
             buf[i] = (int16_t)(amp * env * 32767.0f * sinf(2 * (float)M_PI * notes[k] * i / SR));
         }
-        audio_play_write(buf, n * 2);
+        for (int done = 0; done < n;) {   // the sound ring holds 2 s: feed it as it plays
+            int w = audio_sfx_write(buf + done, (n - done) * 2) / 2;
+            done += w;
+            if (done < n) vTaskDelay(pdMS_TO_TICKS(40));
+        }
     }
     free(buf);
 }
@@ -94,6 +183,12 @@ static void spk_task(void *arg)
     for (;;) {
         xSemaphoreTake(s_ring_mx, portMAX_DELAY);
         uint32_t avail = s_wr - s_rd;
+        if (s_hold && (s_wr - s_hold_from >= HOLD_MAX_SAMPLES || esp_timer_get_time() - s_speech_t > HOLD_QUIET_US)) {
+            ESP_LOGI(TAG, "speech: playing %d ms (%s)", (int)(avail * 1000 / SR), s_wr - s_hold_from >= HOLD_MAX_SAMPLES ? "long answer" : "no more speech");
+            s_hold = false;
+        }
+        if (s_hold) avail = s_hold_from - s_rd;   // play what came before (the opening cue), keep the speech
+        uint32_t fx_avail = s_fx_wr - s_fx_rd;
         if (!playing && (avail >= PREBUFFER_SAMPLES || (avail > 0 && esp_timer_get_time() - idle_since > 400000))) {
             playing = true; fade_in = FADE;
         }
@@ -103,20 +198,47 @@ static void spk_task(void *arg)
             n = avail < FRAME_SAMPLES ? avail : FRAME_SAMPLES;
             if (n < FRAME_SAMPLES) { if (n) s_underruns++; stop = true; }
         }
+        int nf = fx_avail < FRAME_SAMPLES ? fx_avail : FRAME_SAMPLES;
+        static int fx_g = 256;   // the sound's gain: fades out under the voice
+        int g0 = fx_g;
+        if (n > 0 && nf > 0) fx_g = fx_g > 21 ? fx_g - 21 : 0;
+        else if (nf == 0) fx_g = 256;
         for (int i = 0; i < FRAME_SAMPLES; i++) {
             int32_t v = i < n ? s_ring[(s_rd + i) % RING_SAMPLES] : 0;
+            if (fade_in > 0 && i < n) { v = v * (FADE - fade_in) / FADE; fade_in--; }
+            if (stop && i >= n - FADE && i < n) v = v * (n - i) / FADE;
+            if (i < nf) v += s_fx[(s_fx_rd + i) % FX_SAMPLES] * (g0 + (fx_g - g0) * i / FRAME_SAMPLES) / 256;
             if (v >= 32000 || v <= -32000) s_clip++;
             // -3 dB, then a soft knee above ~60% so peaks round off instead of clipping the small speaker
             v = v * 7 / 10;
             if (v > 14000) v = 14000 + (v - 14000) / 3; else if (v < -14000) v = -14000 + (v + 14000) / 3;
-            if (fade_in > 0 && i < n) { v = v * (FADE - fade_in) / FADE; fade_in--; }
-            if (stop && i >= n - FADE && i < n) v = v * (n - i) / FADE;
+            if (v > 32767) v = 32767; else if (v < -32768) v = -32768;
             buf[i * SPK_CH] = v;
             buf[i * SPK_CH + 1] = v;
             buf[i * SPK_CH + 2] = 0;
             buf[i * SPK_CH + 3] = 0;
         }
+        if (n > 0) {   // voice actually going out: loud enough to be heard
+            int64_t e = 0;
+            for (int i = 0; i < n; i += 4) { int32_t v = s_ring[(s_rd + i) % RING_SAMPLES]; e += v < 0 ? -v : v; }
+            if (e / (n / 4) > 300) {
+                int64_t t = esp_timer_get_time();
+                if (t - s_voice_out_t > 620000) ESP_LOGI(TAG, "sync: voice on at %lld ms", t / 1000);
+                s_voice_out_t = t;
+            }
+        }
+        if (nf > 0 && s_fx_voice) {   // a recorded phrase in his voice: the mouth follows it too
+            int64_t e = 0;
+            for (int i = 0; i < nf; i += 4) { int32_t v = s_fx[(s_fx_rd + i) % FX_SAMPLES]; e += v < 0 ? -v : v; }
+            if (e / ((nf + 3) / 4) > 300) {
+                int64_t t = esp_timer_get_time();
+                if (t - s_voice_out_t > 620000) ESP_LOGI(TAG, "sync: phrase on at %lld ms", t / 1000);
+                s_voice_out_t = t;
+            }
+        }
         s_rd += n;
+        s_fx_rd += nf;
+        if (fx_g == 0) s_fx_rd = s_fx_wr;   // faded out under the voice: drop the rest
         if (stop || !playing) { playing = false; if (avail == 0 || stop) idle_since = esp_timer_get_time(); }
         xSemaphoreGive(s_ring_mx);
         int64_t now = esp_timer_get_time();
@@ -186,6 +308,7 @@ void audio_set_volume(int vol)
 void audio_start(void)
 {
     s_ring = heap_caps_malloc(RING_SAMPLES * 2, MALLOC_CAP_SPIRAM);
+    s_fx = heap_caps_malloc(FX_SAMPLES * 2, MALLOC_CAP_SPIRAM);
     s_ring_mx = xSemaphoreCreateMutex();
     set_codec_board_type("S3_LCD_1_85B");
     codec_init_cfg_t cfg = {
