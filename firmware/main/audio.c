@@ -36,8 +36,10 @@ static SemaphoreHandle_t s_ring_mx;
 // speech (a lost "audio_end"), or once HOLD_MAX_SAMPLES are queued: 10 s ahead covers the Wi-Fi stalls
 // seen (2-8 s), and the rest of a long answer keeps coming while it plays (the relay paces it to the room
 // left in the ring). A stall is not the end of an answer: the quiet fallback waits long enough for that.
-#define HOLD_QUIET_US 8000000
-#define HOLD_MAX_SAMPLES (SR * 10)
+#define HOLD_QUIET_US 15000000   // only if "audio_end" never comes: a Wi-Fi stall of several seconds is not the end
+static volatile uint32_t s_hold_max = SR * 10;   // lead queued before a long answer starts (shorter in games)
+void audio_set_hold_lead_s(int s) { s_hold_max = SR * s; }
+#define HOLD_MAX_SAMPLES s_hold_max
 static volatile bool s_hold;
 static volatile int64_t s_speech_t;   // last speech write
 static volatile uint32_t s_hold_from, s_speech_end;   // ring position where the held speech starts / ends
@@ -86,6 +88,11 @@ void audio_sfx_flush(void)
 
 int audio_sfx_buffered_ms(void) { return (int)((s_fx_wr - s_fx_rd) * 1000 / SR); }
 
+// an answer has started and its "audio_end" has not come yet: it is not over, even when the speaker has
+// run dry for a moment (a Wi-Fi stall in the middle of a question): the mic stays closed meanwhile
+static volatile bool s_answer_open;
+bool audio_answer_open(void) { return s_answer_open && esp_timer_get_time() - s_speech_t < 20000000; }
+
 int audio_speech_write(const void *pcm, int bytes)
 {
     xSemaphoreTake(s_ring_mx, portMAX_DELAY);
@@ -94,6 +101,7 @@ int audio_speech_write(const void *pcm, int bytes)
         ESP_LOGI(TAG, "speech: holding until the answer is complete");
     }
     s_speech_t = esp_timer_get_time();
+    s_answer_open = true;
     xSemaphoreGive(s_ring_mx);
     int r = audio_play_write(pcm, bytes);
     s_speech_end = s_wr;
@@ -104,6 +112,7 @@ void audio_speech_release(void)
 {
     if (s_hold) ESP_LOGI(TAG, "speech: answer complete, playing %d ms", audio_play_buffered_ms());
     s_hold = false;
+    s_answer_open = false;
 }
 
 bool audio_speech_held(void) { return s_hold; }
@@ -119,6 +128,7 @@ void audio_play_flush(void)
     s_rd = s_wr;
     s_speech_end = s_wr;
     s_hold = false;
+    s_answer_open = false;
     xSemaphoreGive(s_ring_mx);
 }
 

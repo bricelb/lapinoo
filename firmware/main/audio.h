@@ -8,7 +8,9 @@ int audio_play_write(const void *pcm, int bytes);   // mono PCM16 16 kHz
 int audio_speech_write(const void *pcm, int bytes);   // relay speech: held until the answer is complete
 void audio_speech_release(void);   // the relay says the answer is complete: play it
 int64_t audio_voice_out_us(void);   // last time audible voice went to the speaker (esp_timer us)
-bool audio_speech_held(void);      // speech is queued but not playing yet
+bool audio_speech_held(void);
+bool audio_answer_open(void);
+void audio_set_hold_lead_s(int s);   // seconds queued before a long answer starts playing       // an answer is still coming (no "audio_end" yet)      // speech is queued but not playing yet
 void audio_play_flush(void);
 int audio_sfx_write(const void *pcm, int bytes);   // card sounds, cues: own ring, mixed over the speech
 void audio_sfx_flush(void);

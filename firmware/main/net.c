@@ -112,7 +112,7 @@ static void on_mic_frame(const int16_t *pcm, int samples)
     s_mic_rec = rec;
     if (!s_ws_up || !pre || !s_utt_buf[2]) { rec = false; loud = 0; return; }
     int64_t now = esp_timer_get_time();
-    if (audio_play_buffered_ms() > 0 || audio_sfx_buffered_ms() > 0) spoke_t = now;   // speech or a sound
+    if (audio_play_buffered_ms() > 0 || audio_sfx_buffered_ms() > 0 || audio_answer_open()) spoke_t = now;   // speech, a sound, or an answer not over
     if (now - spoke_t < ECHO_TAIL_US) {   // Lapinou is talking
         if (rec) { rec = false; up_piece(NULL, 0, PIECE_CANCEL); cur = (cur + 1) % 3; }
         loud = 0;
@@ -273,7 +273,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
         char hello[160];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 1.6\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"boot\":%u,\"rssi\":%d}", (unsigned)boot_id(), ap.rssi);
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 1.7\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"boot\":%u,\"rssi\":%d}", (unsigned)boot_id(), ap.rssi);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;
         s_ws_up = true;

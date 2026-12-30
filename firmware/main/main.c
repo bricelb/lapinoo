@@ -485,6 +485,9 @@ static int wanted_cat(void)
     // for the speaker's own buffer, and stays open over the short pauses between words (500 ms)
     int64_t now = esp_timer_get_time(), heard = audio_voice_out_us();
     if (heard && now - heard < 500000 + 120000 && now > 0) return CAT_SPEAK;
+    // the answer is not over (its end has not come, the Wi-Fi stalled mid-question): he thinks, he does not
+    // wait for the user nor listen
+    if (audio_answer_open() && net_session_active()) return CAT_THINK;
     if (g_activity && esp_timer_get_time() - g_activity_t < 8000000 && g_link_state != LINK_LISTENING)
         return g_activity == ACTIVITY_READ ? CAT_READ : CAT_ACT;
     // in a game, the turns are shown one by one: waiting for the answer (attente, suspense), hearing it
@@ -1041,6 +1044,7 @@ void app_main(void)
                 if (play_show("nouvelan")) continue;
             }
         }
+        audio_set_hold_lead_s(g_game ? 6 : 10);   // in a game the turns are short: a shorter wait before he speaks
         int c = wanted_cat();
         {   // a game turn being worked out: a soft thinking tune once, instead of silence (the mic is off
             // while an answer is held; it plays under the voice and fades as soon as the voice starts)
