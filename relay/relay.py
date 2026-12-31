@@ -713,6 +713,8 @@ class Session:
 
     # ---- presence link (duo) ----
     async def on_presence(self, t, m):
+        if t in ("open", "close"):
+            self.sentence.clear()   # pieces of a sentence from the last conversation, never ended
         if t == "open":     # the user pressed the button: a conversation, as on connect for an older watch
             await DUO.user_turn(self)
             self.sleeping = self.asleep = False

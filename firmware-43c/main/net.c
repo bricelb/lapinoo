@@ -296,7 +296,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
         char hello[160];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"avatar-fw 0.5\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"rssi\":%d,\"presence\":1,\"asleep\":%d,\"open\":%d}",
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"avatar-fw 0.6\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"rssi\":%d,\"presence\":1,\"asleep\":%d,\"open\":%d}",
                          ap.rssi, s_asleep ? 1 : 0, s_session ? 1 : 0);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;
@@ -395,6 +395,7 @@ static void session_open(void)
     if (s_session) return;
     s_session = true;
     s_last_activity = esp_timer_get_time();
+    if (uxQueueMessagesWaiting(s_up) == 0) s_cancel_pending = false;   // nothing queued: no stale cancel may mute this one
     audio_cue(true);
     audio_play_flush();   // a duo line still playing gives way to the user
     ESP_LOGI(TAG, "session: open");
@@ -574,6 +575,7 @@ void net_start(void)
         .reconnect_timeout_ms = 3000,
         .network_timeout_ms = 20000,
         .ping_interval_sec = 15,
+        .pingpong_timeout_sec = 45,   // the link stays up: a dead one is seen within 45 s
         .task_stack = 6144,
         .task_prio = 10,
     };
