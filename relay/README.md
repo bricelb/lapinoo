@@ -31,6 +31,14 @@ montre ──wss──▶ tunnel / reverse proxy ──▶ relais (Docker, :8780
 Le relais refuse toute connexion sans l'en-tête `X-Device-Token` égal à `DEVICE_TOKEN`. Derrière Cloudflare Access,
 la montre envoie aussi `CF-Access-Client-Id` et `CF-Access-Client-Secret` (jeton de service), vérifiés par Cloudflare.
 
+## Plusieurs montres, plusieurs personnages
+
+Un même relais peut servir plusieurs montres, chacune avec son personnage : Lapinou (par défaut) et Yeeti sont décrits
+dans `relay.py` (accueils, phrase de `mes_capacites`). Le relais lit le hello de la montre avant d'ouvrir la conversation
+et choisit le personnage d'après son firmware (`PERSONA_BY_FW=avatar-fw=yeeti`) ou d'après `?persona=` dans l'adresse
+de la montre. Chaque personnage a son propre agent ElevenLabs (`ELEVENLABS_AGENT_ID_YEETI`, sa voix et son prompt) ;
+la mémoire des personnes est commune. Une variable `.env` ajoutée demande `docker compose up -d`, pas un simple restart.
+
 `relay.py` est monté en lecture seule dans le conteneur : après une modification, `docker restart claude-avatar-relay`
 suffit, sans reconstruire l'image.
 
