@@ -257,6 +257,8 @@ static void on_json(const char *txt, int len)
         char *js = cJSON_PrintUnformatted(o);
         esp_websocket_client_send_text(s_ws, js, strlen(js), pdMS_TO_TICKS(1000));
         free(js); cJSON_Delete(o);
+    } else if (!strcmp(type, "converse")) {   // duo: a character asked the user something, his answer is awaited
+        if (!g_sleep && !s_session) { ESP_LOGI(TAG, "conversation opened by the relay"); s_open_req = true; }
     } else if (!strcmp(type, "wake")) {   // the relay wakes the character (a message from the other one)
         if (g_sleep) { ESP_LOGI(TAG, "woken by the relay"); g_wake_req = true; }
         else if (s_ws_up) esp_websocket_client_send_text(s_ws, "{\"type\":\"awake\"}", 16, pdMS_TO_TICKS(500));
@@ -295,8 +297,8 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         ESP_LOGI(TAG, "relay connected (TCP_NODELAY on %d socket%s)", nd, nd == 1 ? "" : "s");
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
-        char hello[160];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"avatar-fw 0.6\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"rssi\":%d,\"presence\":1,\"asleep\":%d,\"open\":%d}",
+        char hello[200];
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"avatar-fw 0.7\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"rssi\":%d,\"presence\":1,\"converse\":1,\"asleep\":%d,\"open\":%d}",
                          ap.rssi, s_asleep ? 1 : 0, s_session ? 1 : 0);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;

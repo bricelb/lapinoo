@@ -102,7 +102,7 @@ class Watch:
             async with http.ws_connect(url, headers=headers, heartbeat=15) as ws:
                 self.ws = ws
                 await self.send({"type": "hello", "fw": self.fw, "codec": "adpcm", "sentence": "pieces", "presence": 1,
-                                 "asleep": 0})
+                                 "converse": 1, "asleep": 0})
                 self.log("connected")
                 async for msg in ws:
                     if msg.type == aiohttp.WSMsgType.BINARY:
@@ -133,6 +133,9 @@ class Watch:
                         self.asleep = False
                         self.log("woken by the relay")
                         await self.send({"type": "awake"})
+                    elif t == "converse":
+                        self.log("conversation opened by the relay")
+                        await self.send({"type": "open"})
                     elif t == "end":
                         self.log("conversation over")
                         await self.send({"type": "close"})

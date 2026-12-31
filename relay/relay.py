@@ -229,6 +229,7 @@ class Session:
         # reach it between conversations; it sends "open" / "close" for a conversation, "asleep" / "awake", and
         # "played" when its speaker has emptied
         self.presence = False
+        self.converse, self.duo_open = False, 0.0   # duo: the relay may open the microphone; when it last did
         self.asleep, self.asleep_at = False, 0.0
         self.played_n, self.played_ev, self.last_played_t = 0, asyncio.Event(), 0.0
         self.awake_ev = asyncio.Event()
@@ -422,6 +423,7 @@ class Session:
                     self.boot, self.resume_check = boot, False
                     if m.get("presence"):   # (again after a resume: the link is a new one)
                         self.presence = True
+                        self.converse = bool(m.get("converse"))   # the relay can open its microphone for an answer
                         self.asleep = bool(m.get("asleep")) and not m.get("open")   # pressed: awake, whatever it said
                         self.asleep_at = time.monotonic() if self.asleep else 0.0
                         DUO.arrived(self)
@@ -717,7 +719,10 @@ class Session:
         if t in ("open", "close"):
             self.sentence.clear()   # pieces of a sentence from the last conversation, never ended
         if t == "open":     # the user pressed the button: a conversation, as on connect for an older watch
-            await DUO.user_turn(self)
+            if self.duo_open and time.monotonic() - self.duo_open < 15:   # opened by the duo for his answer
+                self.duo_open = 0.0
+            else:
+                await DUO.user_turn(self)
             await DUO.one_at_a_time(self)
             self.sleeping = self.asleep = False
             self.muted = False
@@ -2030,7 +2035,9 @@ SCENE_GENRES = {
                 "demandez à l'auditeur ce qui doit arriver ensuite (deux ou trois choix), deux fois au plus",
     "blague": "une ou deux blagues, l'un raconte et l'autre réagit ; drôles pour tous, jamais méchantes",
     "devinette": "une vraie devinette (« Qu'est-ce qui… ? », « Je suis… qui suis-je ? ») posée à l'auditeur, après une courte mise en "
-                 "scène entre eux deux ; réponse courte et précise, jamais donnée avant qu'il réponde",
+                 "scène entre eux deux ; réponse courte et précise, jamais donnée avant qu'il réponde ; une devinette classique et connue, "
+                 "juste en français (pas de jeu de mots traduit d'une autre langue), sans rapport avec la date ni l'actualité, "
+                 "sans recherche web",
     "enigme": "une énigme à trois : ils cherchent avec l'auditeur, chacun propose une piste, puis on lui demande sa réponse",
     "quiz": "un quiz de trois questions, une à la fois, posées à tour de rôle ; à la troisième réponse, annoncez le score et concluez",
     "debat": "un petit débat amusant et bienveillant où chacun défend son avis, puis on demande à l'auditeur qui a raison",
@@ -2243,6 +2250,8 @@ class DuoManager:
             "stop": ("D'accord, je me tais.", "All right, I'll be quiet."),
             "gone": (f"Oh, {ny} ne répond plus. On se reparlera plus tard.", f"Oh, {ny} isn't answering any more. We'll talk later."),
             "msg_intro": ("J'ai un message pour toi.", "I have a message for you."),
+            "nudge_mic": (f"Alors, {mem_user()} ? Je t'écoute !", f"So, {mem_user()}? I'm listening!"),
+            "nudge": (f"Alors, {mem_user()} ? Appuie sur un bouton pour nous répondre !", f"So, {mem_user()}? Press a button to answer us!"),
             "trou": ("Oh, j'ai un petit trou de mémoire. On réessaiera dans un instant !", "Oops, my mind went blank. Let's try again in a moment!"),
         }
         return L[what][1 if en else 0]
@@ -2373,7 +2382,40 @@ class DuoManager:
         return bool(self.on and sc and sc.get("question")
                     and time.time() - sc.get("at", 0) < float(env("DUO_ANSWER_MIN", "15")) * 60)
 
-    def brief(self, genre, sujet, first, second, sc=None, answer=None):
+    async def open_mic(self, persona):
+        """open the watch's conversation as a button press would, for the user's answer (firmwares with "converse")"""
+        s = self.present.get(persona)
+        if s is None or s.dev.closed or not getattr(s, "converse", False) or s.el is not None or s.asleep:
+            return False
+        s.duo_open = time.monotonic()
+        await s.to_watch({"type": "converse"})
+        return True
+
+    async def await_answer(self, qk, pair, genre, sujet, at):
+        """the scene asked the user something: open the asker's microphone; with no answer, remind him once,
+        then the characters answer themselves and finish"""
+        still = lambda: self.awaiting() and self.st["scene"].get("at") == at
+        talking = lambda: any(self.present[k].el is not None or self.present[k].opening for k in pair if k in self.present)
+        mic = await self.open_mic(qk)
+        t0, nudged = time.monotonic(), False
+        wait1, wait2 = float(env("DUO_NUDGE_S", "40")), float(env("DUO_NUDGE2_S", "45"))
+        while still():
+            await asyncio.sleep(1.0)
+            if talking():   # his conversation is open: the agent hands his answer on (or he talks of something else)
+                t0 = time.monotonic()
+                continue
+            if not nudged and time.monotonic() - t0 > (8 if mic else wait1):
+                if not self.reachable(qk):
+                    return
+                text = self.line("nudge_mic" if getattr(self.present[qk], "converse", False) else "nudge", qk)
+                await self.say(qk, text)
+                mic = await self.open_mic(qk)
+                nudged, t0 = True, time.monotonic()
+            elif nudged and time.monotonic() - t0 > (8 if mic else wait2):
+                log.info("duo: no answer, the scene ends by itself")
+                return await self.scene(pair[0], genre, sujet, answer="")
+
+    def brief(self, genre, sujet, first, second, sc=None, answer=None, joueur="eux"):
         en = mem_lang() == "en"
         user = mem_user()
         P = lambda k: PERSONAS.get(k, {})
@@ -2389,6 +2431,12 @@ class DuoManager:
             f"{self.name(first)} parle en premier." if not sc else "",
             (f"Seul {self.name(anim[0])} a des gestes (champ geste, sinon vide) : " + ", ".join(SCENE_GESTES) + "."
              if anim else "Aucun personnage n'a de gestes : laisse geste vide."),
+            ("Joueurs : les deux personnages entre eux. Aucune question à " + user + " : l'un pose la devinette, la question ou "
+             "l'énigme, l'autre cherche à voix haute et répond lui-même, parfois juste, parfois faux (gestes bravo ou rate "
+             "s'il a des gestes) ; deux ou trois manches, puis concluez. question = null."
+             if joueur == "eux" and genre in ("devinette", "enigme", "quiz") else
+             f"Joueur : {user}. Les questions sont pour lui seul : dites clairement que c'est à {user} de répondre, "
+             "et pas à l'autre personnage." if genre in ("devinette", "enigme", "quiz") else ""),
             "Langue : anglais." if en else "Langue : français.",
         ]
         if sc:
@@ -2396,8 +2444,12 @@ class DuoManager:
             q = sc.get("question") or {}
             lines.append(f"{self.name(q.get('qui', first))} a demandé à {user} : « {q.get('texte', '')} »"
                          + (f" (réponse attendue : {q['reponse']})" if q.get("reponse") else ""))
-            lines.append(f"{user} a répondu : « {answer} ». Commencez par réagir à sa réponse (juste : geste bravo ; "
-                         "fausse : geste rate, puis la bonne réponse avec gentillesse), puis continuez ou concluez.")
+            if answer:
+                lines.append(f"{user} a répondu : « {answer} ». Commencez par réagir à sa réponse (juste : geste bravo ; "
+                             "fausse : geste rate, puis la bonne réponse avec gentillesse), puis continuez ou concluez.")
+            else:
+                lines.append(f"{user} n'a pas répondu. Sans le lui reprocher, donnez vous-mêmes la réponse (ou choisissez pour lui), "
+                             "puis concluez la scène en quelques répliques ; question = null, fin = true.")
         return "\n".join(x for x in lines if x)
 
     async def write(self, brief):
@@ -2462,12 +2514,13 @@ class DuoManager:
             for k in pair:
                 await self.gesture(k, tool, {"actif": on})
 
-    async def scene(self, me, genre, sujet, talker=None, since=0.0, answer=None):
+    async def scene(self, me, genre, sujet, talker=None, since=0.0, answer=None, joueur="eux"):
         you = self.other(me)
         pair = (me, you)
         old = self.st.get("scene") if answer is not None else None
         if old:
             pair, genre, sujet = (old["pair"][0], old["pair"][1]), old["genre"], old.get("sujet", "")
+            joueur = old.get("joueur", "moi")
         try:
             if talker is not None and answer is not None:   # his answer is handed on: nothing more to say there
                 await asyncio.sleep(1.0)
@@ -2476,7 +2529,7 @@ class DuoManager:
                     await talker.to_watch({"type": "end"})
             elif talker is not None:
                 await self.finish_conversation(talker, since)
-            sc = await self.write(self.brief(genre, sujet, pair[0], pair[1], old, answer))
+            sc = await self.write(self.brief(genre, sujet, pair[0], pair[1], old, answer, joueur))
             said = list(old.get("dit") or [])[-30:] if old else []
             lines = []
             for r in sc.get("repliques") or []:
@@ -2486,8 +2539,10 @@ class DuoManager:
                     lines.append((k, text, str(r.get("geste") or "").strip().lower()))
             q = sc.get("question") or None
             qk = self.who((q or {}).get("qui"), pair) if q else None
-            if q and qk and str(q.get("texte") or "").strip():
-                lines.append((qk, " ".join(str(q["texte"]).split())[:500], ""))
+            if q and qk and str(q.get("texte") or "").strip() and not sc.get("fin"):
+                hint = "" if getattr(self.present.get(qk), "converse", False) else \
+                    " Press a button to answer!" if mem_lang() == "en" else " Appuie sur un bouton pour répondre !"
+                lines.append((qk, " ".join(str(q["texte"]).split())[:500] + hint, ""))
             else:
                 q = None
             if not lines:
@@ -2534,9 +2589,12 @@ class DuoManager:
                 for job in pcm:
                     job.cancel()
             if q and not sc.get("fin"):
-                self.st["scene"] = {"pair": list(pair), "genre": genre, "sujet": sujet, "dit": said[-30:], "at": time.time(),
-                                    "question": {"qui": qk, "texte": q.get("texte"), "reponse": q.get("reponse") or ""}}
+                at = time.time()
+                self.st["scene"] = {"pair": list(pair), "genre": genre, "sujet": sujet, "dit": said[-30:], "at": at,
+                                    "joueur": joueur, "question": {"qui": qk, "texte": q.get("texte"), "reponse": q.get("reponse") or ""}}
                 log.info("duo: scene waits for the answer to: %s", q.get("texte"))
+                self.save()
+                await self.await_answer(qk, pair, genre, sujet, at)
             else:
                 self.st.pop("scene", None)
                 await self.decor(pair, genre, False)
@@ -2642,8 +2700,9 @@ class DuoManager:
                 if self.task and not self.task.done():
                     self.task.cancel()
                 self.st.pop("scene", None)
+                joueur = "moi" if _norm(str(p.get("joueur") or "")).startswith(("moi", "me", "util")) else "eux"
                 self.task = asyncio.create_task(self.scene(me, genre, str(p.get("sujet") or "").strip()[:200],
-                                                           sess, time.monotonic()))
+                                                           sess, time.monotonic(), joueur=joueur))
                 return (f"C'est parti. Dis seulement une phrase très courte (« Avec plaisir ! »), puis tais-toi : {ny} et toi "
                         "allez jouer la scène, la conversation se ferme toute seule."), False
             if action.startswith(("rep", "answer")):

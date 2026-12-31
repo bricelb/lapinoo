@@ -55,6 +55,8 @@ def tools_for(me, you):
                      "genre": S("Pour scene : le genre", enum=["histoire", "blague", "devinette", "enigme", "quiz", "debat", "bulletin",
                                                               "nouvelles", "anecdote", "gentillesse", "papotage", "libre"]),
                      "sujet": S("Pour scene, facultatif : le sujet ou le thème demandé"),
+                     "joueur": S("Pour devinette, énigme ou quiz : moi si la personne veut jouer elle-même (« pose-moi une devinette », "
+                                 "« je veux deviner »), eux si les deux personnages jouent entre eux (par défaut)", enum=["eux", "moi"]),
                      "texte": S("Pour reponse : ce que la personne a répondu, tel quel")}, ["action"], timeout=20),
         client_tool("message_pour", f"Transmet un message à {you}, qui le dira à voix haute sur sa montre, là où elle se trouve "
                     f"(« dis à {you} qu'on passe à table »). annonce : la phrase exacte que {you} dira, à la première personne, par exemple "
