@@ -535,6 +535,7 @@ static int wanted_cat(void)
 static int s_cur_cat = -1;
 
 // returns false when the loop was cut short because the conversation moved on
+static bool s_surprise;          // a surprise loop is playing
 static bool s_cut_on_voice;      // the loop playing gives way as soon as the voice is heard
 static int64_t s_cut_after;       // (voice heard after this time)
 static bool play(const tdv_loop_t *L, bool rect_mode)
@@ -557,6 +558,7 @@ static bool play(const tdv_loop_t *L, bool rect_mode)
         // cut to the new state unless we are about to land on the neutral pose anyway
         // (a quiz reaction cuts too: it plays when the answer is heard, not at the end of the thinking loop)
         if (s_cut_on_voice && f > 0 && audio_voice_out_us() > s_cut_after) { nfr = f; break; }   // an early mime gives way to the voice
+        if (s_surprise && f > 0 && (audio_play_buffered_ms() > 0 || audio_speech_held())) { nfr = f; break; }   // a surprise gives way to a line coming in
         if (s_cur_cat >= 0 && f > 0 && ((nfr - f > 10 && wanted_cat() != s_cur_cat) || ui_tap_pending() || g_bravo || g_rate || (g_show_early && g_show[0] && audio_speech_held_ms() > 400) || (g_sleep_req && audio_play_buffered_ms() == 0))) { nfr = f; break; }
         int64_t now = esp_timer_get_time();
         if (now < next) {
@@ -647,7 +649,9 @@ static bool play_extra(bool entrance)
     s_cur_cat = entrance ? -2 : CAT_IDLE;   // an entrance plays to the end; a surprise gives way to a conversation
     ESP_LOGI(TAG, "%s: %.16s", entrance ? "entrance" : "surprise", pick[k]->name);
     sfx_play(pick[k]->name);   // its sound, when the card has one
+    s_surprise = !entrance;
     bool done = play(pick[k], true);
+    s_surprise = false;
     if (!done) sfx_stop();
     s_cur_cat = keep;
     use_pack(was);
@@ -780,7 +784,7 @@ static void push_all(void) { lcd_push(0, 0, LCD_W, LCD_H); }
 static void power_off(void)
 {
     ESP_LOGI(TAG, "power off (press the top button to start again)");
-    net_sleep();
+    net_power_off();
     audio_set_volume(0);
     memset(s_fb, 0, FB_W * FB_W * 2);
     lcd_push(0, 0, LCD_W, LCD_H);
@@ -1115,7 +1119,7 @@ void app_main(void)
             int64_t now = esp_timer_get_time();
             int64_t heard = audio_voice_out_us();
             bool voice_now = heard && now - heard < 700000;
-            bool waiting = net_session_active() && !voice_now && !g_ringing &&
+            bool waiting = net_session_active() && !voice_now && !g_ringing && !audio_answer_played() &&
                            (audio_speech_held() || g_link_state == LINK_THINKING ||
                             (g_link_state == LINK_SPEAKING && audio_play_buffered_ms() == 0 && audio_answer_open()));
             if (!waiting) { wait_since = 0; filled = false; if (voice_now && !s_sfx_voice) s_react_phrase = 0; }
@@ -1141,7 +1145,7 @@ void app_main(void)
                 int64_t first = act + (usb ? 60 : 40 + esp_random() % 20) * 1000000LL;
                 if (!next_surprise || next_surprise > first || !usb) next_surprise = first;
             }
-            if (c == CAT_IDLE && s_cats == &s_flash_cats && !net_session_active() && !g_sleep && !g_game && !g_story &&
+            if (c == CAT_IDLE && s_cats == &s_flash_cats && !net_session_active() && !net_duo_busy() && !g_sleep && !g_game && !g_story &&
                 !g_ringing && !s_sfx_on && audio_play_buffered_ms() == 0 && now > next_surprise &&
                 (usb || since_act < 2)) {
                 since_act++;
