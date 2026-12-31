@@ -298,7 +298,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
         char hello[200];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"avatar-fw 0.7\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"rssi\":%d,\"presence\":1,\"converse\":1,\"asleep\":%d,\"open\":%d}",
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"avatar-fw 1.1\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"rssi\":%d,\"presence\":1,\"converse\":1,\"asleep\":%d,\"open\":%d}",
                          ap.rssi, s_asleep ? 1 : 0, s_session ? 1 : 0);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;
@@ -362,6 +362,10 @@ static void wifi_use(int i)
     strlcpy((char *)sta.sta.ssid, s_ssid[i], sizeof(sta.sta.ssid));
     if (s_pass[i]) strlcpy((char *)sta.sta.password, s_pass[i], sizeof(sta.sta.password));
     sta.sta.threshold.authmode = s_pass[i] && *s_pass[i] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+    // with several access points for the network, join the strongest (a fast scan takes the first one heard,
+    // sometimes one far away at -89 dBm, where the link to the relay keeps dropping)
+    sta.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    sta.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
     esp_wifi_set_config(WIFI_IF_STA, &sta);
     ESP_LOGI(TAG, "wifi: trying network %d (%s)", i + 1, s_ssid[i]);
 }
@@ -510,16 +514,34 @@ static void session_task(void *arg)
             }
         }
         if (s_listen_on && s_listen_done) send_heard();
+        {   // watchdog: the link to the relay has been down a minute while awake: restart its client
+            static int64_t down_since;
+            int64_t now = esp_timer_get_time();
+            if (s_ws_up || !s_ws_started || g_sleep) down_since = 0;
+            else if (!down_since) down_since = now;
+            else if (now - down_since > 60000000) {
+                ESP_LOGW(TAG, "relay link down for a minute: restarting its client");
+                esp_websocket_client_stop(s_ws);
+                esp_websocket_client_start(s_ws);
+                down_since = 0;
+            }
+        }
         {   // the speaker has emptied (after a line or an answer): the relay waits for this before the next line
-            static int64_t empty_since; static bool had;
+            static int64_t empty_since, played_due; static bool had;
             int64_t now = esp_timer_get_time();
             if (audio_play_buffered_ms() > 0) { had = true; empty_since = 0; }
             else if (had) {
                 if (!empty_since) empty_since = now;
                 else if (now - empty_since > 400000) {
                     had = false;
-                    if (s_ws_up) esp_websocket_client_send_text(s_ws, "{\"type\":\"played\"}", 17, pdMS_TO_TICKS(500));
+                    played_due = now;
                 }
+            }
+            // the relay holds the next line until this arrives: a send that times out (the link busy
+            // receiving) is tried again, for up to 10 s
+            if (played_due && s_ws_up) {
+                if (esp_websocket_client_send_text(s_ws, "{\"type\":\"played\"}", 17, pdMS_TO_TICKS(300)) >= 0
+                    || now - played_due > 10000000) played_due = 0;
             }
         }
         if (s_asleep && !s_wifi_off && !s_session && esp_timer_get_time() - s_asleep_at > WIFI_GRACE_S * 1000000LL) wifi_off();
@@ -532,6 +554,7 @@ static void session_task(void *arg)
             session_close("sleep requested");
             continue;
         }
+        if (audio_play_buffered_ms() > 0) s_last_activity = esp_timer_get_time();   // silence counts from the end of playback
         if (s_session && audio_play_buffered_ms() == 0 && g_link_state != LINK_THINKING &&
             esp_timer_get_time() - s_last_activity > SESSION_IDLE_S * 1000000LL)
             session_close("silence");
@@ -578,6 +601,7 @@ void net_start(void)
         .network_timeout_ms = 20000,
         .ping_interval_sec = 15,
         .pingpong_timeout_sec = 45,   // the link stays up: a dead one is seen within 45 s
+        .enable_close_reconnect = true,   // without it, a close seen while waiting ends the client task for good (no reconnect)
         .task_stack = 6144,
         .task_prio = 10,
     };

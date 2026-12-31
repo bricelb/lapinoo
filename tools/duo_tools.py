@@ -56,7 +56,8 @@ def tools_for(me, you):
                                                               "nouvelles", "anecdote", "gentillesse", "papotage", "libre"]),
                      "sujet": S("Pour scene, facultatif : le sujet ou le thème demandé"),
                      "joueur": S("Pour devinette, énigme ou quiz : moi si la personne veut jouer elle-même (« pose-moi une devinette », "
-                                 "« je veux deviner »), eux si les deux personnages jouent entre eux (par défaut)", enum=["eux", "moi"]),
+                                 "« je veux deviner »), eux si les deux personnages jouent entre eux (par défaut, et toujours pour « tous les deux », "
+                                 "« entre vous », « ensemble »)", enum=["eux", "moi"]),
                      "texte": S("Pour reponse : ce que la personne a répondu, tel quel")}, ["action"], timeout=20),
         client_tool("message_pour", f"Transmet un message à {you}, qui le dira à voix haute sur sa montre, là où elle se trouve "
                     f"(« dis à {you} qu'on passe à table »). annonce : la phrase exacte que {you} dira, à la première personne, par exemple "
@@ -135,7 +136,12 @@ for persona, (me, aid) in CHARS.items():
                                        f"et message_pour seulement quand on te le demande, ou quand un message [Système] dit que le "
                                        "mode duo est actif. Un message [Système] qui te demande de dire un message tel quel : dis-le tel quel. "
                                        f"Quand duo lance une scène, dis une phrase très courte puis tais-toi : {you} et toi la jouez ensuite.")
-    res = call("PATCH", f"/v1/convai/agents/{aid}", {"conversation_config": {"agent": {"prompt": {"prompt": text, "tools": tools}}}})
+    # both names as speech recognition keywords ("Yeeti" was heard as "Jessie")
+    kw = [k for k in (agent["conversation_config"].get("asr") or {}).get("keywords") or [] if k not in ("Yeeti", "Lapinou")]
+    if not REMOVE:
+        kw += ["Yeeti", "Lapinou"]
+    res = call("PATCH", f"/v1/convai/agents/{aid}", {"conversation_config": {"agent": {"prompt": {"prompt": text, "tools": tools}},
+                                                                             "asr": {"keywords": kw}}})
     names = [t.get("name") for t in res["conversation_config"]["agent"]["prompt"].get("tools") or []]
     print(f"{persona}: {len(names)} tools, duo {'present' if 'duo' in names else 'absent'}, message_pour "
           f"{'present' if 'message_pour' in names else 'absent'}")
