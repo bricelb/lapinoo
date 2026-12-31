@@ -766,6 +766,9 @@ class Session:
         self.last_activity = t0
         deadline = t0 + dur * 1.3 + (DUO.line_margin if timeout_extra is None else timeout_extra)
         while time.monotonic() < deadline and not self.dev.closed:
+            if self.presence and DUO.present.get(self.persona) not in (self, None):
+                log.warning("duo: %s's link was replaced during its line", self.persona)
+                return False
             self.played_ev.clear()
             if self.played_n > n0 and not self.outq and time.monotonic() - t0 >= 0.6 * dur:
                 return True
@@ -2516,7 +2519,15 @@ class DuoManager:
                     elif geste in SCENE_GESTES:
                         await self.gesture(k, "spectacle", {"quoi": geste})
                     if not await self.say(k, text, audio):
-                        raise RuntimeError(f"{k}'s line did not play")
+                        # the 1.85B's link can drop and come back (a new presence link): say the line again on it, once
+                        log.info("duo: %s's line did not play, waiting for its link to say it again", k)
+                        for _ in range(40):
+                            if self.reachable(k) and not self.present[k].asleep and self.present[k].codec:
+                                break
+                            await asyncio.sleep(0.5)
+                        await asyncio.sleep(1.0)
+                        if not await self.say(k, text, audio):
+                            raise RuntimeError(f"{k}'s line did not play")
                     said.append(f"{self.name(k)} : {text}")
                     await asyncio.sleep(0.25)
             finally:
