@@ -422,7 +422,7 @@ class Session:
                     self.boot, self.resume_check = boot, False
                     if m.get("presence"):   # (again after a resume: the link is a new one)
                         self.presence = True
-                        self.asleep = bool(m.get("asleep"))
+                        self.asleep = bool(m.get("asleep")) and not m.get("open")   # pressed: awake, whatever it said
                         self.asleep_at = time.monotonic() if self.asleep else 0.0
                         DUO.arrived(self)
                         if m.get("open") and self.el is None:   # pressed before the link was up, or a conversation lost
@@ -650,6 +650,7 @@ class Session:
             self.answer_audio = True
             self.arm_audio_end()
         elif t == "interruption":
+            log.info("interruption (%s): the agent heard speech while talking", self.persona)
             if self.tail_task:
                 self.tail_task.cancel()
             if self.end_task:
@@ -717,6 +718,7 @@ class Session:
             self.sentence.clear()   # pieces of a sentence from the last conversation, never ended
         if t == "open":     # the user pressed the button: a conversation, as on connect for an older watch
             await DUO.user_turn(self)
+            await DUO.one_at_a_time(self)
             self.sleeping = self.asleep = False
             self.muted = False
             # a scene waits for his answer: no greeting, the agent listens and hands it on
@@ -2137,6 +2139,20 @@ class DuoManager:
             if o.heard is not None and not o.heard.done():
                 await o.to_watch({"type": "listen_stop"})
 
+    async def one_at_a_time(self, s):
+        """one conversation at a time: in the same room, each watch's microphone hears the other one talking, and
+        its agent takes it for the user (it cuts itself off, answers the other character)"""
+        if env("DUO_ONE_AT_A_TIME", "1") != "1":
+            return
+        for o in list(self.present.values()):
+            if o is not s and o.el is not None and not o.dev.closed:
+                log.info("duo: %s's conversation closes: the user now talks to %s", o.persona, s.persona)
+                o.drop_speech()
+                o.play_end = 0.0
+                await o.to_watch({"type": "interrupt"})
+                await o.close_conversation("the user talks to the other watch")
+                await o.to_watch({"type": "end"})
+
     # ---- speech
     async def voice(self, persona):
         if persona not in self.voices:
@@ -2584,8 +2600,8 @@ class DuoManager:
                             f"Dis à {user} qu'il faut d'abord la réveiller."), True
                 if o.asleep:
                     return f"{ny} dort. Dis à {user} de {'la' if fem else 'le'} réveiller d'abord, puis de redemander.", True
-                if o.el is not None:
-                    return f"{ny} est en pleine conversation. Proposez de réessayer quand {il} aura fini.", True
+                if o.el is not None:   # (a conversation left open on the other watch: the user is talking here)
+                    await self.one_at_a_time(sess)
                 if sess is None or self.present.get(me) is not sess:
                     return "Ta montre n'a pas la bonne version pour le mode duo.", True
                 self.task = asyncio.create_task(self.handshake(me, time.monotonic()))
