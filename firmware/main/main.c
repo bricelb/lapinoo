@@ -1115,7 +1115,7 @@ void app_main(void)
             int64_t now = esp_timer_get_time();
             int64_t heard = audio_voice_out_us();
             bool voice_now = heard && now - heard < 700000;
-            bool waiting = net_session_active() && !voice_now && !g_ringing &&
+            bool waiting = net_session_active() && !voice_now && !g_ringing && !audio_answer_played() &&
                            (audio_speech_held() || g_link_state == LINK_THINKING ||
                             (g_link_state == LINK_SPEAKING && audio_play_buffered_ms() == 0 && audio_answer_open()));
             if (!waiting) { wait_since = 0; filled = false; if (voice_now && !s_sfx_voice) s_react_phrase = 0; }

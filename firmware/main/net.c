@@ -4,6 +4,7 @@
 // Uplink: 20 ms AEC-cleaned PCM16 frames (640 B). Downlink: PCM16 frames -> speaker ring, JSON -> state.
 
 #include <string.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <sys/stat.h>
 #include <stdlib.h>
@@ -92,10 +93,25 @@ typedef struct { int16_t *pcm; int samples; int kind; } utt_t;
 static int16_t *s_utt_buf[3];       // sentences rotate: a piece of the previous one may still be in the queue
 static volatile int s_up_drops;
 
+// A Wi-Fi stall can block the uplink for seconds while the queue fills. The relay only closes a sentence on
+// its "sentence_end" / "sentence_cancel", so a lost marker would glue the next sentence to this one: the last
+// queue slot is kept for markers, a sentence that lost a piece ends with a cancel, and if even a marker cannot
+// be queued (or a send failed), uplink_task sends a cancel once it has emptied the queue.
+static bool s_utt_broken;               // the current sentence lost a piece (mic task only)
+static volatile bool s_cancel_pending;  // a marker was lost: uplink_task owes the relay a cancel
+
 static void up_piece(int16_t *pcm, int samples, int kind)
 {
+    if (s_cancel_pending) { s_up_drops++; s_utt_broken = kind == PIECE; return; }
+    if (kind == PIECE) {
+        if (s_utt_broken || uxQueueSpacesAvailable(s_up) <= 1) { s_utt_broken = true; s_up_drops++; }
+        else { utt_t u = {pcm, samples, PIECE}; xQueueSend(s_up, &u, 0); }
+        return;
+    }
+    if (s_utt_broken) { kind = PIECE_CANCEL; pcm = NULL; samples = 0; }
+    s_utt_broken = false;
     utt_t u = {pcm, samples, kind};
-    if (xQueueSend(s_up, &u, 0) != pdTRUE) s_up_drops++;
+    if (xQueueSend(s_up, &u, 0) != pdTRUE) { s_up_drops++; s_cancel_pending = true; }
 }
 
 static volatile bool s_mic_rec;   // the user is speaking (a sentence is being recorded)
@@ -161,7 +177,10 @@ static void uplink_task(void *arg)
     for (;;) {
         xQueueReceive(s_up, &u, portMAX_DELAY);
         if (s_up_drops) { ESP_LOGW(TAG, "uplink: %d piece(s) dropped (queue full)", s_up_drops); s_up_drops = 0; }
-        if (!s_ws_up || !esp_websocket_client_is_connected(s_ws)) continue;
+        if (!s_ws_up || !esp_websocket_client_is_connected(s_ws)) {
+            if (uxQueueMessagesWaiting(s_up) == 0) s_cancel_pending = false;   // no link: the relay starts afresh
+            continue;
+        }
         int64_t t0 = esp_timer_get_time();
         int r = 0;
         if (u.samples >= 2) {
@@ -171,6 +190,11 @@ static void uplink_task(void *arg)
         if (r >= 0 && u.kind != PIECE) {
             const char *js = u.kind == PIECE_END ? "{\"type\":\"sentence_end\"}" : "{\"type\":\"sentence_cancel\"}";
             r = esp_websocket_client_send_text(s_ws, js, strlen(js), pdMS_TO_TICKS(20000));
+        }
+        if (r < 0) s_cancel_pending = true;   // a piece or a marker did not go out: close that sentence
+        if (s_cancel_pending && uxQueueMessagesWaiting(s_up) == 0) {
+            const char *js = "{\"type\":\"sentence_cancel\"}";
+            if (esp_websocket_client_send_text(s_ws, js, strlen(js), pdMS_TO_TICKS(20000)) >= 0) s_cancel_pending = false;
         }
         int dt = (int)((esp_timer_get_time() - t0) / 1000);
         if (dt > s_st_up_max) s_st_up_max = dt;
@@ -304,7 +328,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
         char hello[160];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 2.2\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"boot\":%u,\"rssi\":%d}", (unsigned)boot_id(), ap.rssi);
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 2.7\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"boot\":%u,\"rssi\":%d}", (unsigned)boot_id(), ap.rssi);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;
         s_ws_up = true;
@@ -895,8 +919,8 @@ static void roam_check(const char *why)
         if (memcmp(ap[i].bssid, cur.bssid, 6) && (best < 0 || ap[i].rssi > ap[best].rssi)) best = i;
     ESP_LOGI(TAG, "roam check (%s): current %d dBm ch %d, best other %d dBm ch %d", why, cur.rssi, cur.primary,
              best < 0 ? 0 : ap[best].rssi, best < 0 ? 0 : ap[best].primary);
-    // below -75 dBm the audio stutters: 4 dB is then worth the switch
-    if (best < 0 || ap[best].rssi < cur.rssi + (cur.rssi < -75 ? 4 : 6)) return;
+    // below -70 dBm the audio stutters: 5 dB is then worth the switch; above, only 8 dB (no ping-pong)
+    if (best < 0 || ap[best].rssi < cur.rssi + (cur.rssi < -70 ? 5 : 8)) return;
     wifi_config_t cfg;
     esp_wifi_get_config(WIFI_IF_STA, &cfg);
     memcpy(cfg.sta.bssid, ap[best].bssid, 6);
@@ -947,9 +971,9 @@ static void session_task(void *arg)
             // minute, the first time 20 s after start-up; a good one every 5 min
             static bool first = true;
             wifi_ap_record_t ap;
-            bool weak = esp_wifi_sta_get_ap_info(&ap) == ESP_OK && ap.rssi < -75;
+            bool weak = esp_wifi_sta_get_ap_info(&ap) == ESP_OK && ap.rssi < -70;
             if (!s_session && !g_ringing && (moved || (first && now > 20000000) || now - last_roam > (weak ? 60000000 : 300000000))) {
-                if (moved || weak) roam_check(moved ? "moved" : "weak signal");
+                if (moved || weak || first) roam_check(moved ? "moved" : weak ? "weak signal" : "after boot");   // after boot: one scan may have picked a passing peak
                 last_roam = now;
                 first = false;
             }
@@ -1013,6 +1037,19 @@ static void wifireset_task(void *arg)
 //   wifireset  forget the networks added from the setup page
 //   u <size> <name>   receive <size> raw bytes and write them to the card as /sdcard/lapinoo/<name>
 //                     (tools/sd_upload.py: new animation packs without taking the card out)
+// Logs go out through the USB driver without waiting: when the Mac opened the port once and then closed
+// it, nothing reads any more and the default console blocked the task that logs (the speaker task:
+// the voice froze mid-sentence until the port was opened again). A line that does not fit is dropped.
+static int log_usb(const char *fmt, va_list ap)
+{
+    char buf[320];
+    int n = vsnprintf(buf, sizeof buf, fmt, ap);
+    if (n <= 0) return n;
+    if (n >= (int)sizeof buf) n = sizeof buf - 1;
+    usb_serial_jtag_write_bytes(buf, n, pdMS_TO_TICKS(2));
+    return n;
+}
+
 static void console_task(void *arg)
 {
     char line[400];
@@ -1149,9 +1186,11 @@ void net_start(void)
     xTaskCreatePinnedToCore(uplink_task, "uplink", 4096, NULL, 6, NULL, 0);
     xTaskCreatePinnedToCoreWithCaps(session_task, "session", 6144, NULL, 5, NULL, 0, MALLOC_CAP_SPIRAM);   // stacks in PSRAM: internal RAM is for Wi-Fi and TLS
     tools_init();
-    usb_serial_jtag_driver_config_t uj = {.rx_buffer_size = 1024, .tx_buffer_size = 256};
-    if (usb_serial_jtag_driver_install(&uj) == ESP_OK)
+    usb_serial_jtag_driver_config_t uj = {.rx_buffer_size = 1024, .tx_buffer_size = 2048};
+    if (usb_serial_jtag_driver_install(&uj) == ESP_OK) {
+        esp_log_set_vprintf(log_usb);   // logs never wait for the Mac
         xTaskCreatePinnedToCoreWithCaps(console_task, "usbcmd", 4096, NULL, 3, NULL, 0, MALLOC_CAP_SPIRAM);
+    }
     ESP_LOGI(TAG, "ready: press the top button to talk");
     audio_set_frame_cb(on_mic_frame);
 }
