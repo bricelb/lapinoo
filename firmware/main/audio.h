@@ -12,6 +12,7 @@ bool audio_speech_held(void);
 void audio_sfx_set_voice(bool v);   // the sound ring now plays one of his recorded phrases (the mouth follows)
 int audio_speech_held_ms(void);      // how long the current answer has been held
 bool audio_answer_open(void);
+bool audio_answer_played(void);   // the current answer has started playing
 void audio_set_hold_lead_s(int s);   // seconds queued before a long answer starts playing       // an answer is still coming (no "audio_end" yet)      // speech is queued but not playing yet
 void audio_play_flush(void);
 int audio_sfx_write(const void *pcm, int bytes);   // card sounds, cues: own ring, mixed over the speech

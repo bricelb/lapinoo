@@ -7,3 +7,5 @@ extern volatile bool g_sleep;        // asleep: no conversation until woken
 extern volatile bool g_wake_req;     // top button pressed while asleep
 void net_session_close(void);
 void net_ring(void);   // alarm: wake and open a conversation
+void net_asleep(void);   // the display went to sleep: tell the relay, Wi-Fi off after a grace period
+void net_awake(void);    // woken: Wi-Fi back on if it was off

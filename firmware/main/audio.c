@@ -92,7 +92,9 @@ int audio_sfx_buffered_ms(void) { return (int)((s_fx_wr - s_fx_rd) * 1000 / SR);
 // an answer has started and its "audio_end" has not come yet: it is not over, even when the speaker has
 // run dry for a moment (a Wi-Fi stall in the middle of a question): the mic stays closed meanwhile
 static volatile bool s_answer_open;
+static volatile bool s_answer_played;   // the current answer has started to play: no "wait" phrase inside it
 bool audio_answer_open(void) { return s_answer_open && esp_timer_get_time() - s_speech_t < 20000000; }
+bool audio_answer_played(void) { return s_answer_played && audio_answer_open(); }
 
 int audio_speech_write(const void *pcm, int bytes)
 {
@@ -114,6 +116,7 @@ void audio_speech_release(void)
     if (s_hold) ESP_LOGI(TAG, "speech: answer complete, playing %d ms", audio_play_buffered_ms());
     s_hold = false;
     s_answer_open = false;
+    s_answer_played = false;
 }
 
 bool audio_speech_held(void) { return s_hold; }
@@ -184,6 +187,7 @@ static void spk_task(void *arg)
         xSemaphoreTake(s_ring_mx, portMAX_DELAY);
         uint32_t avail = s_wr - s_rd;
         if (s_hold && (s_wr - s_hold_from >= HOLD_MAX_SAMPLES || esp_timer_get_time() - s_speech_t > HOLD_QUIET_US)) {
+            if (s_answer_open) s_answer_played = true;
             ESP_LOGI(TAG, "speech: playing %d ms (%s)", (int)(avail * 1000 / SR), s_wr - s_hold_from >= HOLD_MAX_SAMPLES ? "long answer" : "no more speech");
             s_hold = false;
         }

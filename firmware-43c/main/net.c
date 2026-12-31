@@ -39,7 +39,20 @@ static volatile uint32_t s_rx_audio;
 static volatile int64_t s_last_activity;   // last real speech (either side)
 static volatile bool s_session;            // a conversation is open (button pressed)
 static volatile bool s_end_req, s_open_req;
-volatile bool g_sleep, g_wake_req;   // bytes of agent speech received
+volatile bool g_sleep, g_wake_req;
+
+// Presence link (duo mode on the relay): while the watch is awake the link to the relay stays up between
+// conversations, so the relay can have the character say a line (the other character's message, a duo scene)
+// or ask the microphone how loud the other watch sounds. A conversation is opened and closed over it with
+// "open" / "close". Asleep, the watch keeps Wi-Fi WIFI_GRACE_S (a message can still wake it), then turns it
+// off to save the battery, until it is woken.
+#define WIFI_GRACE_S 180
+static volatile bool s_ws_started, s_open_pending, s_asleep, s_wifi_off;
+static volatile int64_t s_asleep_at;
+#define LISTEN_MAX 2000             // 40 s of loudness values, one per 20 ms
+static uint16_t *s_listen;          // what the microphone heard, for the relay's proximity test
+static volatile int s_listen_n, s_listen_max;
+static volatile bool s_listen_on, s_listen_done;
 
 static char *cfg_str(nvs_handle_t h, const char *key)
 {
@@ -94,13 +107,26 @@ static void up_piece(int16_t *pcm, int samples, int kind)
     if (xQueueSend(s_up, &u, 0) != pdTRUE) { s_up_drops++; s_cancel_pending = true; }
 }
 
+static uint16_t isqrt64(int64_t m)
+{
+    uint32_t lo = 0, hi = 65535;
+    while (lo < hi) { uint32_t mid = (lo + hi + 1) / 2; if ((int64_t)mid * mid <= m) lo = mid; else hi = mid - 1; }
+    return lo;
+}
+
 static void on_mic_frame(const int16_t *pcm, int samples)
 {
     static int16_t *pre;            // last PRE_FRAMES frames
     static int pre_pos, loud, quiet, voice, cur, len, sent;
     static bool rec;
     if (!pre) pre = heap_caps_malloc(PRE_FRAMES * FRAME_BYTES, MALLOC_CAP_SPIRAM);
-    if (!s_ws_up || !pre || !s_utt_buf[2]) {
+    if (s_listen_on && s_listen && !s_listen_done) {   // proximity test: loudness only, never the sound itself
+        int64_t e2 = 0;
+        for (int i = 0; i < samples; i++) e2 += (int32_t)pcm[i] * pcm[i];
+        s_listen[s_listen_n++] = isqrt64(e2 / samples);
+        if (s_listen_n >= s_listen_max) s_listen_done = true;
+    }
+    if (!s_ws_up || !s_session || !pre || !s_utt_buf[2]) {
         if (rec) { rec = false; up_piece(NULL, 0, PIECE_CANCEL); cur = (cur + 1) % 3; }
         loud = 0;
         return;
@@ -231,6 +257,19 @@ static void on_json(const char *txt, int len)
         char *js = cJSON_PrintUnformatted(o);
         esp_websocket_client_send_text(s_ws, js, strlen(js), pdMS_TO_TICKS(1000));
         free(js); cJSON_Delete(o);
+    } else if (!strcmp(type, "converse")) {   // duo: a character asked the user something, his answer is awaited
+        if (!g_sleep && !s_session) { ESP_LOGI(TAG, "conversation opened by the relay"); s_open_req = true; }
+    } else if (!strcmp(type, "wake")) {   // the relay wakes the character (a message from the other one)
+        if (g_sleep) { ESP_LOGI(TAG, "woken by the relay"); g_wake_req = true; }
+        else if (s_ws_up) esp_websocket_client_send_text(s_ws, "{\"type\":\"awake\"}", 16, pdMS_TO_TICKS(500));
+    } else if (!strcmp(type, "listen")) {   // proximity test: measure what the microphone hears until listen_stop
+        int ms = cJSON_GetNumberValue(cJSON_GetObjectItem(m, "ms"));
+        if (!s_listen) s_listen = heap_caps_malloc(LISTEN_MAX * 2, MALLOC_CAP_SPIRAM);
+        s_listen_max = ms > 0 && ms / 20 < LISTEN_MAX ? ms / 20 : LISTEN_MAX;
+        s_listen_n = 0; s_listen_done = false; s_listen_on = s_listen != NULL;
+        ESP_LOGI(TAG, "listening for the other watch (max %d ms)", s_listen_max * 20);
+    } else if (!strcmp(type, "listen_stop")) {
+        if (s_listen_on) s_listen_done = true;
     } else if (!strcmp(type, "end")) {
         ESP_LOGI(TAG, "agent ended the conversation");
         s_end_req = true;   // closed by session_task (cannot stop the client from its own task)
@@ -258,11 +297,13 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         ESP_LOGI(TAG, "relay connected (TCP_NODELAY on %d socket%s)", nd, nd == 1 ? "" : "s");
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
-        char hello[128];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"avatar-fw 0.4\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"rssi\":%d}", ap.rssi);
+        char hello[200];
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"avatar-fw 1.1\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"rssi\":%d,\"presence\":1,\"converse\":1,\"asleep\":%d,\"open\":%d}",
+                         ap.rssi, s_asleep ? 1 : 0, s_session ? 1 : 0);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;
         s_ws_up = true;
+        s_open_pending = false;   // "open":1 in the hello: a conversation is open here, the relay opens one if needed
         break;
     }
     case WEBSOCKET_EVENT_DISCONNECTED:
@@ -321,6 +362,10 @@ static void wifi_use(int i)
     strlcpy((char *)sta.sta.ssid, s_ssid[i], sizeof(sta.sta.ssid));
     if (s_pass[i]) strlcpy((char *)sta.sta.password, s_pass[i], sizeof(sta.sta.password));
     sta.sta.threshold.authmode = s_pass[i] && *s_pass[i] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+    // with several access points for the network, join the strongest (a fast scan takes the first one heard,
+    // sometimes one far away at -89 dBm, where the link to the relay keeps dropping)
+    sta.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    sta.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
     esp_wifi_set_config(WIFI_IF_STA, &sta);
     ESP_LOGI(TAG, "wifi: trying network %d (%s)", i + 1, s_ssid[i]);
 }
@@ -328,6 +373,7 @@ static void wifi_use(int i)
 static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        if (s_wifi_off) return;   // turned off on purpose (asleep)
         ESP_LOGW(TAG, "wifi disconnected, retrying");
         if (++s_fail >= 3 && s_ssid[1]) { s_fail = 0; s_net ^= 1; wifi_use(s_net); }
         vTaskDelay(pdMS_TO_TICKS(1000));
@@ -337,7 +383,7 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         s_fail = 0;
         ESP_LOGI(TAG, "wifi up, ip " IPSTR " | internal free %u KB, largest block %u KB", IP2STR(&e->ip_info.ip),
                  (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024), (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
-        if (s_ws && s_session && !esp_websocket_client_is_connected(s_ws)) esp_websocket_client_start(s_ws);
+        if (s_ws && !s_ws_started) { s_ws_started = true; esp_websocket_client_start(s_ws); }   // the presence link
     }
 }
 
@@ -348,26 +394,87 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 #define BTN_GPIO 0
 #define SESSION_IDLE_S 30
 
+static void wifi_on(void);
+
 static void session_open(void)
 {
     if (s_session) return;
     s_session = true;
     s_last_activity = esp_timer_get_time();
+    if (uxQueueMessagesWaiting(s_up) == 0) s_cancel_pending = false;   // nothing queued: no stale cancel may mute this one
     audio_cue(true);
+    audio_play_flush();   // a duo line still playing gives way to the user
     ESP_LOGI(TAG, "session: open");
-    esp_websocket_client_start(s_ws);
+    if (s_ws_up && esp_websocket_client_is_connected(s_ws))
+        esp_websocket_client_send_text(s_ws, "{\"type\":\"open\"}", 15, pdMS_TO_TICKS(1000));
+    else { s_open_pending = true; wifi_on(); }   // sent on "relay connected"
 }
 
 static void session_close(const char *why)
 {
     if (!s_session) return;
     s_session = false;
-    s_ws_up = false;
+    s_open_pending = false;
     ESP_LOGI(TAG, "session: close (%s)", why);
-    esp_websocket_client_stop(s_ws);
+    // the link stays up (presence): only the conversation closes
+    if (s_ws_up && esp_websocket_client_is_connected(s_ws))
+        esp_websocket_client_send_text(s_ws, "{\"type\":\"close\"}", 16, pdMS_TO_TICKS(500));
     audio_play_flush();
-    g_link_state = LINK_OFFLINE;
+    g_link_state = s_ws_up ? LINK_IDLE : LINK_OFFLINE;
     audio_cue(false);
+}
+
+// ---------------------------------------------------------------- asleep: Wi-Fi kept WIFI_GRACE_S, then off
+static void wifi_on(void)
+{
+    if (!s_wifi_off) return;
+    s_wifi_off = false;
+    esp_wifi_start();
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    esp_wifi_connect();   // the presence link restarts once the address is back
+    ESP_LOGI(TAG, "wifi on");
+}
+
+void net_asleep(void)
+{
+    s_asleep = true;
+    s_asleep_at = esp_timer_get_time();
+    if (s_ws_up && esp_websocket_client_is_connected(s_ws))
+        esp_websocket_client_send_text(s_ws, "{\"type\":\"asleep\"}", 17, pdMS_TO_TICKS(500));
+}
+
+void net_awake(void)
+{
+    s_asleep = false;
+    if (s_wifi_off) wifi_on();
+    else if (s_ws_up && esp_websocket_client_is_connected(s_ws))
+        esp_websocket_client_send_text(s_ws, "{\"type\":\"awake\"}", 16, pdMS_TO_TICKS(500));
+}
+
+static void wifi_off(void)
+{
+    ESP_LOGI(TAG, "asleep for %d s: wifi off", WIFI_GRACE_S);
+    s_wifi_off = true;
+    s_ws_up = false;
+    if (s_ws_started) { s_ws_started = false; esp_websocket_client_stop(s_ws); }
+    esp_wifi_disconnect();
+    esp_wifi_stop();
+    g_link_state = LINK_OFFLINE;
+}
+
+static void send_heard(void)
+{
+    // {"type":"heard","rms":[v,...]}: up to 2000 values of 5 digits
+    int n = s_listen_n;
+    char *js = heap_caps_malloc(40 + n * 7, MALLOC_CAP_SPIRAM);
+    s_listen_on = false;
+    if (!js) return;
+    int k = sprintf(js, "{\"type\":\"heard\",\"rms\":[");
+    for (int i = 0; i < n; i++) k += sprintf(js + k, i ? ",%u" : "%u", s_listen[i]);
+    k += sprintf(js + k, "]}");
+    if (s_ws_up) esp_websocket_client_send_text(s_ws, js, k, pdMS_TO_TICKS(3000));
+    ESP_LOGI(TAG, "heard: %d values sent", n);
+    free(js);
 }
 
 void net_session_close(void) { session_close("sleep"); }
@@ -399,13 +506,45 @@ static void session_task(void *arg)
             static int64_t last_buf;
             int64_t now = esp_timer_get_time();
             int ms = audio_play_buffered_ms();
-            if (s_session && s_ws_up && ms > 0 && now - last_buf > 1000000) {
+            if (s_ws_up && ms > 0 && now - last_buf > 1000000) {
                 last_buf = now;
                 char js[48];
                 int n = snprintf(js, sizeof(js), "{\"type\":\"buf\",\"ms\":%d}", ms);
                 esp_websocket_client_send_text(s_ws, js, n, pdMS_TO_TICKS(100));
             }
         }
+        if (s_listen_on && s_listen_done) send_heard();
+        {   // watchdog: the link to the relay has been down a minute while awake: restart its client
+            static int64_t down_since;
+            int64_t now = esp_timer_get_time();
+            if (s_ws_up || !s_ws_started || g_sleep) down_since = 0;
+            else if (!down_since) down_since = now;
+            else if (now - down_since > 60000000) {
+                ESP_LOGW(TAG, "relay link down for a minute: restarting its client");
+                esp_websocket_client_stop(s_ws);
+                esp_websocket_client_start(s_ws);
+                down_since = 0;
+            }
+        }
+        {   // the speaker has emptied (after a line or an answer): the relay waits for this before the next line
+            static int64_t empty_since, played_due; static bool had;
+            int64_t now = esp_timer_get_time();
+            if (audio_play_buffered_ms() > 0) { had = true; empty_since = 0; }
+            else if (had) {
+                if (!empty_since) empty_since = now;
+                else if (now - empty_since > 400000) {
+                    had = false;
+                    played_due = now;
+                }
+            }
+            // the relay holds the next line until this arrives: a send that times out (the link busy
+            // receiving) is tried again, for up to 10 s
+            if (played_due && s_ws_up) {
+                if (esp_websocket_client_send_text(s_ws, "{\"type\":\"played\"}", 17, pdMS_TO_TICKS(300)) >= 0
+                    || now - played_due > 10000000) played_due = 0;
+            }
+        }
+        if (s_asleep && !s_wifi_off && !s_session && esp_timer_get_time() - s_asleep_at > WIFI_GRACE_S * 1000000LL) wifi_off();
         if (s_open_req) { s_open_req = false; if (!s_session) session_open(); }
         if (s_end_req) {   // let the goodbye finish playing first
             if (audio_play_buffered_ms() == 0) { s_end_req = false; session_close("agent hung up"); }
@@ -415,6 +554,7 @@ static void session_task(void *arg)
             session_close("sleep requested");
             continue;
         }
+        if (audio_play_buffered_ms() > 0) s_last_activity = esp_timer_get_time();   // silence counts from the end of playback
         if (s_session && audio_play_buffered_ms() == 0 && g_link_state != LINK_THINKING &&
             esp_timer_get_time() - s_last_activity > SESSION_IDLE_S * 1000000LL)
             session_close("silence");
@@ -460,6 +600,8 @@ void net_start(void)
         .reconnect_timeout_ms = 3000,
         .network_timeout_ms = 20000,
         .ping_interval_sec = 15,
+        .pingpong_timeout_sec = 45,   // the link stays up: a dead one is seen within 45 s
+        .enable_close_reconnect = true,   // without it, a close seen while waiting ends the client task for good (no reconnect)
         .task_stack = 6144,
         .task_prio = 10,
     };
@@ -471,6 +613,8 @@ void net_start(void)
     xTaskCreatePinnedToCore(uplink_task, "uplink", 4096, NULL, 6, NULL, 0);
     xTaskCreatePinnedToCore(session_task, "session", 4096, NULL, 5, NULL, 0);
     tools_init();
+    s_ws_started = true;
+    esp_websocket_client_start(s_ws);   // presence link: it connects as soon as Wi-Fi is up, and stays up while awake
     ESP_LOGI(TAG, "ready: press the top button to talk");
     audio_set_frame_cb(on_mic_frame);
 }
