@@ -73,10 +73,25 @@ static int16_t *s_utt_buf[3];       // sentences rotate: a piece of the previous
 static volatile int s_up_drops;
 static int64_t s_mic_t0;
 
+// A Wi-Fi stall can block the uplink for seconds while the queue fills. The relay only closes a sentence on
+// its "sentence_end" / "sentence_cancel", so a lost marker would glue the next sentence to this one: the last
+// queue slot is kept for markers, a sentence that lost a piece ends with a cancel, and if even a marker cannot
+// be queued, uplink_task sends a cancel once it has emptied the queue (nothing is queued until then).
+static bool s_utt_broken;               // the current sentence lost a piece (mic task only)
+static volatile bool s_cancel_pending;  // a marker was lost: uplink_task owes the relay a cancel
+
 static void up_piece(int16_t *pcm, int samples, int kind)
 {
+    if (s_cancel_pending) { s_up_drops++; s_utt_broken = kind == PIECE; return; }
+    if (kind == PIECE) {
+        if (s_utt_broken || uxQueueSpacesAvailable(s_up) <= 1) { s_utt_broken = true; s_up_drops++; }
+        else { utt_t u = {pcm, samples, PIECE}; xQueueSend(s_up, &u, 0); }
+        return;
+    }
+    if (s_utt_broken) { kind = PIECE_CANCEL; pcm = NULL; samples = 0; }
+    s_utt_broken = false;
     utt_t u = {pcm, samples, kind};
-    if (xQueueSend(s_up, &u, 0) != pdTRUE) s_up_drops++;
+    if (xQueueSend(s_up, &u, 0) != pdTRUE) { s_up_drops++; s_cancel_pending = true; }
 }
 
 static void on_mic_frame(const int16_t *pcm, int samples)
@@ -136,7 +151,10 @@ static void uplink_task(void *arg)
     for (;;) {
         xQueueReceive(s_up, &u, portMAX_DELAY);
         if (s_up_drops) { ESP_LOGW(TAG, "uplink: %d piece(s) dropped (queue full)", s_up_drops); s_up_drops = 0; }
-        if (!z || !s_ws_up || !esp_websocket_client_is_connected(s_ws)) continue;
+        if (!z || !s_ws_up || !esp_websocket_client_is_connected(s_ws)) {
+            if (uxQueueMessagesWaiting(s_up) == 0) s_cancel_pending = false;   // no link: the relay starts afresh
+            continue;
+        }
         int64_t t0 = esp_timer_get_time();
         int r = 0;
         if (u.samples >= 2) {
@@ -146,6 +164,11 @@ static void uplink_task(void *arg)
         if (r >= 0 && u.kind != PIECE) {
             const char *js = u.kind == PIECE_END ? "{\"type\":\"sentence_end\"}" : "{\"type\":\"sentence_cancel\"}";
             r = esp_websocket_client_send_text(s_ws, js, strlen(js), pdMS_TO_TICKS(20000));
+        }
+        if (s_cancel_pending && uxQueueMessagesWaiting(s_up) == 0) {   // a lost marker: close that sentence now
+            const char *js = "{\"type\":\"sentence_cancel\"}";
+            esp_websocket_client_send_text(s_ws, js, strlen(js), pdMS_TO_TICKS(20000));
+            s_cancel_pending = false;
         }
         int dt = (int)((esp_timer_get_time() - t0) / 1000);
         if (r < 0) ESP_LOGW(TAG, "uplink: send failed after %d ms", dt);
@@ -236,7 +259,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
         char hello[128];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"avatar-fw 0.3\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"rssi\":%d}", ap.rssi);
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"avatar-fw 0.4\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"rssi\":%d}", ap.rssi);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;
         s_ws_up = true;
@@ -388,8 +411,7 @@ static void session_task(void *arg)
             if (audio_play_buffered_ms() == 0) { s_end_req = false; session_close("agent hung up"); }
             continue;
         }
-        if (g_sleep_req && s_session && audio_play_buffered_ms() == 0 && g_link_state != LINK_THINKING &&
-            esp_timer_get_time() - s_last_activity > 1500000) {
+        if (s_session && tools_sleep_ready()) {
             session_close("sleep requested");
             continue;
         }

@@ -53,6 +53,7 @@ void audio_play_flush(void)
     xSemaphoreGive(s_ring_mx);
 }
 
+int64_t audio_last_in_us(void) { return s_last_in; }
 int audio_play_buffered_ms(void) { return (int)((s_wr - s_rd) * 1000 / SR); }
 
 static void tone(const int *notes, int count, int ms, float amp)

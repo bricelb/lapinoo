@@ -293,7 +293,7 @@ static bool play(const tdv_loop_t *L, bool rect_mode)
         esp_task_wdt_reset();
         slot_t *s = &s_slot[sl];
         // cut to the new state unless we are about to land on the neutral pose anyway
-        if (s_cur_cat >= 0 && f > 0 && ((nfr - f > 10 && wanted_cat() != s_cur_cat) || ui_tap_pending() || (g_sleep_req && audio_play_buffered_ms() == 0))) { nfr = f; break; }
+        if (s_cur_cat >= 0 && f > 0 && ((nfr - f > 10 && wanted_cat() != s_cur_cat) || ui_tap_pending() || tools_sleep_ready())) { nfr = f; break; }
         int64_t now = esp_timer_get_time();
         if (now < next) {
             int64_t wait_ms = (next - now + 999) / 1000;
@@ -416,8 +416,7 @@ void app_main(void)
     int64_t last_log = 0;
     for (unsigned turn = 0;; turn++) {
         ui_tap_t tap;
-        if (g_sleep_req && audio_play_buffered_ms() == 0) {   // asked by voice: sleep once the goodbye has played
-            vTaskDelay(pdMS_TO_TICKS(1500));
+        if (tools_sleep_ready()) {   // asked by voice: sleep once the goodbye has played
             g_sleep_req = false;
             g_sleep = true;
             tap.x = tap.y = -1;

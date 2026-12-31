@@ -25,6 +25,17 @@ typedef struct { int64_t when; uint8_t kind; char label[40]; } alarm_t;   // kin
 static alarm_t s_al[MAX_ALARMS];
 static int s_nal;
 volatile bool g_sleep_req;
+static int64_t s_sleep_req_t;
+
+// asked by voice to sleep: wait for the goodbye (it comes after the tool result) to arrive and finish playing,
+// or give up waiting for it after 8 s
+bool tools_sleep_ready(void)
+{
+    if (!g_sleep_req || audio_play_buffered_ms() > 0) return false;
+    int64_t now = esp_timer_get_time(), in = audio_last_in_us();
+    if (in > s_sleep_req_t) return now - in > 1000000;
+    return now - s_sleep_req_t > 8000000;
+}
 char g_ring_text[160];        // what the agent should announce when an alarm rings
 volatile bool g_ring_pending;
 volatile bool g_ringing, g_ring_ack;
@@ -90,7 +101,8 @@ bool tools_run(const char *name, cJSON *p, char *res, size_t n)
         return true;
     }
     if (!strcmp(name, "go_to_sleep")) {
-        g_sleep_req = true;   // the main loop waits for the reply to finish playing, then sleeps
+        s_sleep_req_t = esp_timer_get_time();
+        g_sleep_req = true;   // the main loop waits for the goodbye to finish playing, then sleeps (tools_sleep_ready)
         snprintf(res, n, "la montre s'endort dès que tu as fini de parler ; dis au revoir en une phrase");
         return true;
     }

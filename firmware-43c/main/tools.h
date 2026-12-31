@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include "cJSON.h"
 extern volatile bool g_sleep_req;     // agent asked to sleep (go_to_sleep)
+bool tools_sleep_ready(void);         // ... and its goodbye has played
 extern char g_ring_text[160];
 extern volatile bool g_ring_pending;
 void tools_init(void);               // after the network stack is up
