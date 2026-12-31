@@ -42,6 +42,30 @@ la mémoire des personnes est commune. Une variable `.env` ajoutée demande `doc
 `relay.py` est monté en lecture seule dans le conteneur : après une modification, `docker restart claude-avatar-relay`
 suffit, sans reconstruire l'image.
 
+## Deux personnages ensemble (mode duo)
+
+Avec deux montres (Lapinou sur la 1.85B, Yeeti sur la 1.43C), les deux personnages peuvent se parler. Rien ne change
+avec une seule montre : le mode duo ne démarre que si les deux sont réveillés et qu'on le leur demande
+(« parlez ensemble »), et « taisez-vous » l'arrête. Il demande des firmwares qui gardent leur liaison avec le relais
+pendant l'éveil (hello `"presence":1`) et les deux outils `duo` et `message_pour` sur les agents :
+
+```bash
+docker exec -i claude-avatar-relay python - < ../tools/duo_tools.py     # --remove pour les retirer
+```
+
+- **Proches ou loin.** Au démarrage, un personnage parle à voix haute pendant que le micro de l'autre montre mesure
+  ce qu'il entend (seulement le volume, jamais le son). Entendu : ils sont dans la même pièce. Pas entendu après
+  deux essais : ils sont loin et ne communiquent plus que par le relais.
+- **Messages.** « Dis à Yeeti qu'on doit passer à table » : Yeeti le dit sur sa montre, là où elle est. Un personnage
+  endormi depuis moins de 3 minutes (sa montre garde le Wi-Fi ce temps-là) est réveillé, sauf la nuit (22 h à 8 h,
+  `DUO_NIGHT`). Sinon le message attend son réveil (12 h au plus, `DUO_MSG_KEEP_H`), et le personnage qui l'a reçu
+  dit tout de suite qu'il n'est pas remis.
+- **Tour de parole.** Le relais dit lui-même chaque réplique avec la voix du personnage (synthèse ElevenLabs, voix lue
+  sur son agent) et attend que la montre ait fini de la jouer (`played`) avant la suivante.
+- **L'utilisateur d'abord.** Un appui sur le bouton d'une montre arrête le duo et ouvre une conversation normale.
+- L'état (actif, proches ou loin, messages en attente) est dans `data/duo.json`.
+- `../tools/duo_sim.py` simule les deux montres pour essayer sans matériel.
+
 ## Tester sans la montre
 
 ```bash
@@ -63,6 +87,10 @@ Le chemin est celui de la montre (jeton, relais, agent). Le micro est coupé pen
   lecture), `user_text`, `agent_text`, `activity` (`read` | `act` | `zoe`), `tool` (outil exécuté par la montre),
   `ready`, `error`.
 - De la montre vers le relais (JSON) : `hello`, `text` (message tapé), `tool_result`, `sleep` / `wake`.
+- Liaison de présence (hello `"presence":1`, `"asleep":0|1`) : le relais n'ouvre pas de conversation à la connexion.
+  Montre → relais : `open` / `close` (le bouton), `asleep` / `awake`, `played` (haut-parleur vide depuis 400 ms),
+  `heard` (`rms` : un volume par 20 ms). Relais → montre : `wake`, `listen` (`ms` au plus) / `listen_stop`, `end`
+  (fin de la conversation, la liaison reste).
 
 ## Mémoire et compagnon
 

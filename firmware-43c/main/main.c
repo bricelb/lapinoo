@@ -441,6 +441,7 @@ void app_main(void)
             if (g_sleep) {
                 // asleep: close any conversation, dim the neutral pose, wait for a tap or the top button
                 net_session_close();
+                net_asleep();
                 ESP_LOGI(TAG, "sleep");
                 while (ui_get_tap(&tap, 200)) {}   // drop the tap that chose Dodo
                 if (have_sleep) {
@@ -460,6 +461,7 @@ void app_main(void)
                     lcd_brightness(0xFF);
                 }
                 g_sleep = false; g_wake_req = false;
+                net_awake();
                 ESP_LOGI(TAG, "wake");
             }
             continue;

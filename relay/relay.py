@@ -225,6 +225,14 @@ class Session:
         self.wake_frames = int(env("WAKE_FRAMES", "4"))
         self.preroll_bytes = int(env("PREROLL_MS", "1200")) * RATE * 2 // 1000
         self.log_text = env("LOG_TEXT", "1") == "1"
+        # duo (see DuoManager): a watch whose hello says "presence":1 keeps its link while awake, so the relay can
+        # reach it between conversations; it sends "open" / "close" for a conversation, "asleep" / "awake", and
+        # "played" when its speaker has emptied
+        self.presence = False
+        self.asleep, self.asleep_at = False, 0.0
+        self.played_n, self.played_ev, self.last_played_t = 0, asyncio.Event(), 0.0
+        self.awake_ev = asyncio.Event()
+        self.heard = None           # future for the "heard" answer to a "listen"
 
     async def to_watch(self, obj):
         """a message to the watch; while it is away (parked, see handle_ws) tool calls and texts wait for it"""
@@ -277,6 +285,8 @@ class Session:
         self.last_activity = time.monotonic()
         self.el_task = asyncio.create_task(self.downlink(self.el))
         asyncio.create_task(self.feed_silence(self.el))
+        if DUO.on:
+            asyncio.create_task(DUO.context_for(self, self.el))
         if ctx is not None:
             el = self.el
 
@@ -367,6 +377,9 @@ class Session:
                         await self.open_conversation(first_message="")
                     await self.send_sentence()
                     continue
+                if t in ("open", "close", "asleep", "awake", "played", "heard"):
+                    await self.on_presence(t, m)
+                    continue
                 if t == "bye":   # the watch closes the conversation on purpose: nothing to resume
                     self.bye = True
                     continue
@@ -407,6 +420,11 @@ class Session:
                         self.codec = "adpcm" if m.get("codec") == "adpcm" else "pcm"
                         await self.open_conversation()
                     self.boot, self.resume_check = boot, False
+                    if m.get("presence") and not self.presence:
+                        self.presence = True
+                        self.asleep = bool(m.get("asleep"))
+                        self.asleep_at = time.monotonic() if self.asleep else 0.0
+                        DUO.arrived(self)
                     await self.push_pending()
                 elif t == "tool_result" and self.el is not None:
                     await self.el.send_json({"type": "client_tool_result", "tool_call_id": m.get("id"),
@@ -581,6 +599,8 @@ class Session:
             log.error("downlink error: %r", e)
         if self.el is el:  # ElevenLabs ended it (max duration, error): go idle, keep the watch
             await self.close_conversation("ended by ElevenLabs")
+            if self.presence:   # (end_call) the watch closes its side once the goodbye has played
+                await self.to_watch({"type": "end"})
 
     async def on_el_message(self, el, m):
         t = m.get("type")
@@ -689,6 +709,73 @@ class Session:
         else:
             log.debug("unhandled %s", t)
 
+    # ---- presence link (duo) ----
+    async def on_presence(self, t, m):
+        if t == "open":     # the user pressed the button: a conversation, as on connect for an older watch
+            await DUO.user_turn(self)
+            self.sleeping = self.asleep = False
+            self.muted = False
+            await self.open_conversation()
+        elif t == "close":
+            self.bye = True
+            await self.close_conversation("closed on the watch")
+        elif t == "asleep":
+            self.asleep, self.asleep_at = True, time.monotonic()
+            self.awake_ev.clear()
+            await self.close_conversation("watch asleep")
+            DUO.fell_asleep(self)
+        elif t == "awake":
+            was = self.asleep
+            self.asleep = False
+            self.awake_ev.set()
+            if was:
+                DUO.woke_up(self)
+        elif t == "played":
+            self.played_n += 1
+            self.last_played_t = time.monotonic()
+            self.played_ev.set()
+        elif t == "heard" and self.heard is not None and not self.heard.done():
+            self.heard.set_result([int(x) for x in (m.get("rms") or []) if isinstance(x, (int, float))])
+
+    async def play_line(self, pcm: bytes, timeout_extra=None):
+        """Duo: one line of speech outside any conversation. Returns once the watch says its speaker has emptied
+        (after at least most of the line's length), False if it did not within the line's length plus a margin
+        (a Wi-Fi stall on the watch can hold the audio for tens of seconds)."""
+        if self.dev.closed or self.codec is None or not pcm:
+            return False
+        dur = len(pcm) / (RATE * 2)
+        n0, t0 = self.played_n, time.monotonic()
+        self.muted = False
+        self.enc = AdpcmEncoder()
+        step = FRAME_BYTES * 12
+        for i in range(0, len(pcm), step):
+            part = pcm[i:i + step]
+            if len(part) % FRAME_BYTES:
+                part += bytes(FRAME_BYTES - len(part) % FRAME_BYTES)
+            await self.send_speech(part)
+        self.outq.append(({"type": "audio_end"}, 0))
+        self.out_event.set()
+        self.play_end = max(self.play_end, t0) + dur
+        self.last_activity = t0
+        deadline = t0 + dur * 1.3 + (DUO.line_margin if timeout_extra is None else timeout_extra)
+        while time.monotonic() < deadline and not self.dev.closed:
+            self.played_ev.clear()
+            if self.played_n > n0 and not self.outq and time.monotonic() - t0 >= 0.6 * dur:
+                return True
+            try:
+                await asyncio.wait_for(self.played_ev.wait(), min(1.0, max(0.05, deadline - time.monotonic())))
+            except asyncio.TimeoutError:
+                pass
+        log.warning("duo: %s did not finish its line (%.1f s) in time", self.persona, dur)
+        return False
+
+    async def listen(self, max_ms):
+        """Duo: ask the watch for the loudness its microphone hears (one value per 20 ms) until stop_listen"""
+        loop = asyncio.get_running_loop()
+        self.heard = loop.create_future()
+        await self.to_watch({"type": "listen", "ms": int(max_ms)})
+        return self.heard
+
     # ---- timers ----
     async def watchdog(self):
         while not self.dev.closed:
@@ -699,6 +786,8 @@ class Session:
                 self.sleep_after_speech = False
                 self.sleeping = True
                 await self.close_conversation("asked to sleep")
+                if self.presence:
+                    await self.to_watch({"type": "end"})
                 continue
             if self.el is not None:
                 # audio arrives faster than real time: count silence from the end of playback
@@ -719,6 +808,8 @@ class Session:
                 limit = 60 if self.state == "thinking" else self.idle_s
                 if quiet > limit:
                     await self.close_conversation(f"{self.idle_s:.0f} s of silence")
+                    if self.presence:
+                        await self.to_watch({"type": "end"})
             elif not self.sleeping and self.nudge_s > 0 and now - self.idle_since > self.nudge_s:
                 self.idle_since = now
                 await self.open_conversation(first_message=f"{mem_user()}, are you still there?" if mem_lang() == "en" else env("NUDGE_MESSAGE", f"{mem_user()}, tu es toujours là ?"))
@@ -747,7 +838,7 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
     log.info("watch connected from %s", request.headers.get("CF-Connecting-IP", request.remote))
     # which character this watch is: ?persona= on its URL, else from its hello (PERSONA_BY_FW), read before
     # anything is opened so the greeting comes from the right agent; the hello is handed on to the uplink
-    early, persona = [], persona_for(request.query.get("persona", ""), "")
+    early, persona, presence = [], persona_for(request.query.get("persona", ""), ""), False
     try:
         first = await dev.receive(timeout=float(env("HELLO_WAIT_S", "2.5")))
         early.append(first)
@@ -755,6 +846,8 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
             m = json.loads(first.data)
             if m.get("type") == "hello":
                 persona = persona_for("", str(m.get("fw", "")))
+        if first.type == aiohttp.WSMsgType.TEXT:
+            presence = bool(json.loads(first.data).get("presence"))
     except (asyncio.TimeoutError, ValueError, AttributeError, RuntimeError):
         pass
     log.info("character: %s", persona)
@@ -768,7 +861,9 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
         s = Session(dev, request.app["http"])
         s.persona = persona
         s.early = early
-        if env("GREET_ON_CONNECT", "1") == "1":
+        if presence:
+            await s.set_state("idle")    # a presence link: a conversation opens on the watch's "open"
+        elif env("GREET_ON_CONNECT", "1") == "1":
             await s.open_conversation()  # the agent's own first message greets the user
         else:
             await s.set_state("idle")    # tap to talk: nothing open, nothing billed until {"type":"wake"}
@@ -782,6 +877,7 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
     finally:
         for t in tasks:
             t.cancel()
+        DUO.left(s)
         resume_s = float(env("RESUME_S", "60"))
         if (s.el is not None and not s.el.closed and s.resume_ok and not s.bye and not s.sleeping
                 and resume_s > 0 and dev.closed):
@@ -1490,6 +1586,8 @@ async def run_server_tool(name, params, sess=None):
             return str(e) or type(e).__name__, True
     if name == "zoetrope":
         return await zoetrope_tool(p)
+    if name in DUO_TOOLS:
+        return await DUO.tool(name, p, sess)
     if name == "web_search":
         return await _search(str(p.get("query", "")).strip(), False, p.get("days"))
     if name == "get_news":
@@ -1498,7 +1596,8 @@ async def run_server_tool(name, params, sess=None):
     return f"outil inconnu : {name}", True
 
 
-SERVER_TOOLS = {"zoetrope", "web_search", "get_news", "mes_capacites", "memoriser", "oublier", "souvenirs", "changer_utilisateur", "langue"} | MAIL_TOOLS | DAV_TOOLS
+DUO_TOOLS = {"duo", "message_pour"}
+SERVER_TOOLS = DUO_TOOLS | {"zoetrope", "web_search", "get_news", "mes_capacites", "memoriser", "oublier", "souvenirs", "changer_utilisateur", "langue"} | MAIL_TOOLS | DAV_TOOLS
 
 
 async def health(_request):
@@ -1628,9 +1727,9 @@ YEETI_LONG_EN = {
 }
 PERSONAS = {
     "lapinou": {"fr": (GREET_SHORT, GREET_MEDIUM, GREET_LONG), "en": (GREET_SHORT_EN, GREET_MEDIUM_EN, GREET_LONG_EN),
-                "head": "Et avec ma tête de lapin bien remplie"},
+                "head": "Et avec ma tête de lapin bien remplie", "name": "Lapinou", "fem": False},
     "yeeti": {"fr": (YEETI_SHORT, YEETI_MEDIUM, YEETI_LONG), "en": (YEETI_SHORT_EN, YEETI_MEDIUM_EN, YEETI_LONG_EN),
-              "head": "Et avec ma bibliothèque dans la tête"},
+              "head": "Et avec ma bibliothèque dans la tête", "name": "Yeeti", "fem": True},
 }
 DEFAULT_PERSONA = env("DEFAULT_PERSONA", "lapinou")
 
@@ -1855,6 +1954,449 @@ async def start_context(tier, gap):
     lines.append("Pour tes jeux de cette conversation (quiz, charades, devinettes), pioche dans ces thèmes : " + ", ".join(themes)
                  + ". Invente des questions nouvelles à chaque partie, jamais les classiques déjà posées (koala, Canberra, pieuvre).")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- duo: two characters, two watches, one relay
+# Invisible with a single watch. Once both characters are awake and the user asks them to talk together
+# (the agent's duo tool, "commencer"), one says a line aloud while the other's microphone listens: heard, they
+# are close (same room), not heard twice, they are apart and talk only through the relay. Every line is spoken by
+# the relay itself (ElevenLabs text to speech with the character's own voice, taken from its agent), one at a
+# time: the next waits until the watch says its speaker has emptied ("played"). The user always comes first:
+# a button press on either watch stops the duo's lines and opens a normal conversation there.
+# Messages ("dis à Yeeti qu'on passe à table"): the agent calls message_pour with the sentence the other
+# character says; a sleeping character whose watch is still online is woken (never at night); otherwise the
+# message waits for its next wake-up, and the agent tells the user it was not delivered.
+import math as _math
+
+DUO_FILE = env("DUO_FILE", "/app/data/duo.json")
+
+
+def _env_db(pcm):
+    """loudness of PCM16 per 20 ms, in dB"""
+    a = array("h"); a.frombytes(pcm[: len(pcm) // 2 * 2])
+    n = FRAME_BYTES // 2
+    out = []
+    for i in range(0, len(a) - n + 1, n):
+        e = sum(x * x for x in a[i:i + n]) / n
+        out.append(10 * _math.log10(max(e, 1.0)))
+    return out
+
+
+def heard_match(ref_pcm, heard_rms):
+    """Did the listening watch hear this line? Correlates the line's loudness envelope with what the other
+    microphone heard, at the best time offset. Returns (heard, correlation, dB above the room's background)."""
+    ref = _env_db(ref_pcm)
+    h = [20 * _math.log10(max(float(v), 1.0)) for v in heard_rms]
+    if len(ref) < 10 or len(h) < len(ref) // 2:
+        return False, 0.0, 0.0
+    top = max(ref)
+    voiced = [i for i, v in enumerate(ref) if v > top - 25]
+    if len(voiced) < 10:
+        return False, 0.0, 0.0
+    r = [ref[i] for i in voiced]
+    rm = sum(r) / len(r)
+    rd = [x - rm for x in r]
+    rn = _math.sqrt(sum(x * x for x in rd)) or 1.0
+    background = sorted(h)[len(h) * 3 // 10]
+    best, best_lag = -1.0, 0
+    hp = h + [background] * len(ref)   # the line may end after the window
+    for lag in range(0, max(1, len(h) - len(ref) // 2)):
+        seg = [hp[lag + i] for i in voiced]
+        sm = sum(seg) / len(seg)
+        sd = [x - sm for x in seg]
+        sn = _math.sqrt(sum(x * x for x in sd)) or 1.0
+        c = sum(a * b for a, b in zip(rd, sd)) / (rn * sn)
+        if c > best:
+            best, best_lag = c, lag
+    level = sum(hp[best_lag + i] for i in voiced) / len(voiced) - background
+    ok = best >= float(env("DUO_HEAR_CORR", "0.45")) and level >= float(env("DUO_HEAR_DB", "6"))
+    return ok, round(best, 2), round(level, 1)
+
+
+class DuoManager:
+    def __init__(self):
+        self.present = {}          # persona -> Session of a watch on a presence link
+        self.st = {"on": False, "mode": "", "queue": [], "failed": []}
+        try:
+            self.st.update(json.load(open(DUO_FILE)))
+        except FileNotFoundError:
+            pass
+        except Exception as e:   # noqa: BLE001
+            log.error("duo file unreadable (%r)", e)
+        self.task = None           # the running handshake (later: scene)
+        self.speak = asyncio.Lock()   # one line at a time, whatever the watch
+        self.voices, self.tts_cache = {}, collections.OrderedDict()
+        self.line_margin = float(env("DUO_LINE_MARGIN_S", "30"))
+        self.grace_s = float(env("DUO_WIFI_GRACE_S", "180"))   # the watches keep Wi-Fi this long after falling asleep
+
+    # ---- state
+    @property
+    def on(self):
+        return bool(self.st.get("on"))
+
+    def save(self):
+        try:
+            tmp = DUO_FILE + ".tmp"
+            json.dump(self.st, open(tmp, "w"), ensure_ascii=False, indent=1)
+            os.replace(tmp, DUO_FILE)
+        except Exception as e:   # noqa: BLE001
+            log.error("duo state not saved: %r", e)
+
+    def name(self, persona):
+        return PERSONAS.get(persona, {}).get("name") or persona.capitalize()
+
+    def other(self, persona, wanted=""):
+        """the character a message or a duo goes to: the one named, else the other one known"""
+        w = _norm(str(wanted or "")).strip()
+        for k in PERSONAS:
+            if k != persona and w and (w in k or w in _norm(self.name(k))):
+                return k
+        others = [k for k in PERSONAS if k != persona]
+        live = [k for k in others if k in self.present]
+        return (live or others or [None])[0]
+
+    def night(self):
+        a, _, b = env("DUO_NIGHT", "22-8").partition("-")
+        try:
+            h = _gdt.datetime.now(_TZ).hour
+            a, b = int(a), int(b)
+        except ValueError:
+            return False
+        return h >= a or h < b if a > b else a <= h < b
+
+    def reachable(self, persona):
+        s = self.present.get(persona)
+        return s is not None and not s.dev.closed and s.codec is not None
+
+    # ---- presence events from the sessions
+    def arrived(self, s):
+        old = self.present.get(s.persona)
+        self.present[s.persona] = s
+        log.info("duo: %s on a presence link (%s)%s", s.persona, "asleep" if s.asleep else "awake",
+                 ", replacing an older link" if old is not None and old is not s else "")
+        if not s.asleep:
+            asyncio.create_task(self.deliver_queue(s, delay=2.0))
+
+    def left(self, s):
+        if self.present.get(s.persona) is s:
+            del self.present[s.persona]
+            log.info("duo: %s left", s.persona)
+            if self.task and not self.task.done():
+                self.task.cancel()
+                other = self.other(s.persona)
+                if other and self.reachable(other) and not self.present[other].asleep:
+                    asyncio.create_task(self.say(other, self.line("gone", other, s.persona)))
+
+    def fell_asleep(self, s):
+        log.info("duo: %s fell asleep", s.persona)
+        if self.task and not self.task.done():
+            self.task.cancel()
+
+    def woke_up(self, s):
+        log.info("duo: %s woke up", s.persona)
+        asyncio.create_task(self.deliver_queue(s, delay=3.0))
+
+    async def user_turn(self, s):
+        """the user pressed a watch's button: the duo stops talking at once"""
+        if self.task and not self.task.done():
+            log.info("duo: %s's user wants to talk, the duo stops", s.persona)
+            self.task.cancel()
+        for o in list(self.present.values()):
+            if o.outq or o.play_end > time.monotonic():
+                o.drop_speech()
+                o.play_end = 0.0
+                await o.to_watch({"type": "interrupt"})
+            if o.heard is not None and not o.heard.done():
+                await o.to_watch({"type": "listen_stop"})
+
+    # ---- speech
+    async def voice(self, persona):
+        if persona not in self.voices:
+            async with _session().get(f"{API}/v1/convai/agents/{agent_for(persona)}", headers={"xi-api-key": env("ELEVENLABS_API_KEY")},
+                                      timeout=aiohttp.ClientTimeout(total=20)) as r:
+                d = await r.json(content_type=None)
+            t = (d.get("conversation_config") or {}).get("tts") or {}
+            if not t.get("voice_id"):
+                raise RuntimeError(f"no voice on {persona}'s agent")
+            self.voices[persona] = (t["voice_id"], env("DUO_TTS_MODEL") or t.get("model_id") or "eleven_flash_v2_5",
+                                    {"stability": t.get("stability", 0.5), "similarity_boost": t.get("similarity_boost", 0.8),
+                                     "speed": t.get("speed", 1.0)})
+        return self.voices[persona]
+
+    async def tts(self, persona, text):
+        key = (persona, text)
+        if key in self.tts_cache:
+            self.tts_cache.move_to_end(key)
+            return self.tts_cache[key]
+        vid, model, vs = await self.voice(persona)
+        async with _session().post(f"{API}/v1/text-to-speech/{vid}", params={"output_format": "pcm_16000"},
+                                   headers={"xi-api-key": env("ELEVENLABS_API_KEY")},
+                                   json={"text": text, "model_id": model, "voice_settings": vs},
+                                   timeout=aiohttp.ClientTimeout(total=40)) as r:
+            if r.status != 200:
+                raise RuntimeError(f"text to speech HTTP {r.status}: {(await r.text())[:200]}")
+            pcm = await r.read()
+        self.tts_cache[key] = pcm
+        while len(self.tts_cache) > 40:
+            self.tts_cache.popitem(last=False)
+        return pcm
+
+    async def say(self, persona, text, pcm=None):
+        """one line, spoken by this character on its own watch; True once it has played"""
+        async with self.speak:
+            s = self.present.get(persona)
+            if s is None or s.dev.closed:
+                return False
+            try:
+                pcm = pcm or await self.tts(persona, text)
+            except Exception as e:   # noqa: BLE001
+                log.error("duo: no speech for %s: %r", persona, e)
+                return False
+            log.info("duo: %s says (%.1f s): %s", persona, len(pcm) / (RATE * 2), text)
+            await s.to_watch({"type": "agent_text", "text": text})
+            return await s.play_line(pcm)
+
+    async def wait_quiet(self, s, since, max_s=30.0):
+        """until the character's agent has finished saying its answer (the watch says it has played it)"""
+        t0 = time.monotonic()
+        await asyncio.sleep(1.0)
+        while time.monotonic() - t0 < max_s and s.el is not None and not s.dev.closed:
+            heard_audio = s.last_audio_t > since
+            if (s.answer_done and not s.outq and s.state != "thinking" and time.monotonic() > s.play_end + 0.5
+                    and (not heard_audio or s.last_played_t > s.last_audio_t)):
+                await asyncio.sleep(0.4)
+                return
+            await asyncio.sleep(0.25)
+
+    async def finish_conversation(self, s, since):
+        """let a character finish the sentence its agent is saying, then close its conversation"""
+        await self.wait_quiet(s, since)
+        if s.el is not None:
+            await s.close_conversation("the duo takes over")
+            await s.to_watch({"type": "end"})
+        await asyncio.sleep(0.5)
+
+    # ---- lines (French; English when the current user speaks English)
+    def line(self, what, me, you=None):
+        nm, ny = self.name(me), self.name(you) if you else ""
+        fem_y = PERSONAS.get(you, {}).get("fem", False) if you else False
+        en = mem_lang() == "en"
+        L = {
+            "probe1": (f"{ny}, est-ce que tu m'entends ?", f"{ny}, can you hear me?"),
+            "probe2": (f"Youhou, {ny} ! Tu m'entends, tout près de toi ?", f"Yoo-hoo, {ny}! Can you hear me, right next to you?"),
+            "near_yes": (f"Oui, {ny}, je t'entends très bien ! Nous sommes tout près l'un de l'autre.",
+                         f"Yes, {ny}, I can hear you very well! We're right next to each other."),
+            "near_ok": ("Chouette ! On va pouvoir s'amuser à deux.", "Great! We can have fun together."),
+            "far_reply": (f"{ny} m'appelle, mais je ne l'entends pas : nous sommes loin l'un de l'autre. Je reste joignable par la maison.",
+                          f"{ny} is calling me, but I can't hear {'her' if fem_y else 'him'}: we're far apart. I can still get messages."),
+            "far_ok": (f"{ny} est loin, mais {'elle' if fem_y else 'il'} m'a répondu. Je peux {'lui'} transmettre tes messages : dis-moi « dis à {ny} que… ».",
+                       f"{ny} is far away, but answered me. I can pass on your messages: just say “tell {ny} that…”."),
+            "stop": ("D'accord, je me tais.", "All right, I'll be quiet."),
+            "gone": (f"Oh, {ny} ne répond plus. On se reparlera plus tard.", f"Oh, {ny} isn't answering any more. We'll talk later."),
+            "msg_intro": ("J'ai un message pour toi.", "I have a message for you."),
+        }
+        return L[what][1 if en else 0]
+
+    # ---- the proximity test
+    async def handshake(self, me, since):
+        you = self.other(me)
+        nm, ny = self.name(me), self.name(you)
+        listener = None
+        try:
+            speaker = self.present[me]
+            await self.finish_conversation(speaker, since)
+            near, tries = False, []
+            for probe in ("probe1", "probe2"):
+                listener = self.present.get(you)
+                speaker = self.present.get(me)
+                if listener is None or speaker is None:
+                    raise asyncio.CancelledError
+                text = self.line(probe, me, you)
+                pcm = await self.tts(me, text)
+                heard = await listener.listen(len(pcm) * 1000 // (RATE * 2) + 40000)
+                await asyncio.sleep(0.4)
+                played = await self.say(me, text, pcm)
+                await asyncio.sleep(1.2)   # the end of the line reaches the other microphone
+                await listener.to_watch({"type": "listen_stop"})
+                try:
+                    rms_list = await asyncio.wait_for(heard, 15)
+                except asyncio.TimeoutError:
+                    rms_list = []
+                ok, corr, level = heard_match(pcm, rms_list)
+                tries.append((probe, played, len(rms_list), corr, level))
+                log.info("duo: %s heard %s's %s? %s (played %s, %d values, correlation %.2f, %.1f dB above background)",
+                         you, me, probe, ok, played, len(rms_list), corr, level)
+                if ok:
+                    near = True
+                    break
+            mode = "proche" if near else "distance"
+            self.st.update(on=True, mode=mode, since=time.time(), pair=[me, you])
+            self.save()
+            if near:
+                await self.say(you, self.line("near_yes", you, me))
+                await self.say(me, self.line("near_ok", me, you))
+            else:
+                await self.say(you, self.line("far_reply", you, me))
+                await self.say(me, self.line("far_ok", me, you))
+            log.info("duo: on, %s (%s)", mode, tries)
+        except asyncio.CancelledError:
+            log.info("duo: handshake stopped")
+            if listener is not None and not listener.dev.closed:
+                await listener.to_watch({"type": "listen_stop"})
+            raise
+        except Exception as e:   # noqa: BLE001
+            log.error("duo: handshake failed: %r", e)
+
+    # ---- messages
+    async def deliver(self, s, text, intro=False):
+        """speak a message on the target's watch: inside its conversation if one is open, else as a line"""
+        if s.el is not None and not s.el.closed:
+            await s.el.send_json({"type": "user_message", "text":
+                f"[Système] Message à transmettre tout de suite à la personne près de toi. Dis-le tel quel, puis reprends : « {text} »"})
+            return True
+        if intro:
+            await self.say(s.persona, self.line("msg_intro", s.persona))
+        return await self.say(s.persona, text)
+
+    async def wake(self, s, max_s=10.0):
+        s.awake_ev.clear()
+        await s.to_watch({"type": "wake"})
+        try:
+            await asyncio.wait_for(s.awake_ev.wait(), max_s)
+        except asyncio.TimeoutError:
+            return False
+        await asyncio.sleep(2.0)   # the waking-up animation
+        return True
+
+    def queue(self, frm, to, text):
+        self.st.setdefault("queue", []).append({"from": frm, "to": to, "text": text, "at": time.time()})
+        self.save()
+
+    async def deliver_queue(self, s, delay=0.0):
+        await asyncio.sleep(delay)
+        keep_s = float(env("DUO_MSG_KEEP_H", "12")) * 3600
+        q, now = self.st.get("queue") or [], time.time()
+        mine = [m for m in q if m["to"] == s.persona]
+        if not mine:
+            return
+        self.st["queue"] = [m for m in q if m["to"] != s.persona]
+        for m in mine:
+            if now - m["at"] > keep_s:
+                self.st.setdefault("failed", []).append(m)
+                log.info("duo: message from %s to %s expired", m["from"], m["to"])
+        self.save()
+        first = True
+        for m in [m for m in mine if now - m["at"] <= keep_s]:
+            if s.dev.closed or s.asleep:
+                self.queue(m["from"], m["to"], m["text"])
+                continue
+            ok = await self.deliver(s, m["text"], intro=first)
+            first = False
+            log.info("duo: waiting message from %s %s to %s", m["from"], "delivered" if ok else "NOT delivered", s.persona)
+            if not ok:
+                self.queue(m["from"], m["to"], m["text"])
+
+    async def send_message(self, frm, to, text, since):
+        s = self.present.get(to)
+        sender = self.present.get(frm)
+        if self.st.get("mode") == "proche" and sender is not None and sender.el is not None:
+            await self.wait_quiet(sender, since, 20)   # in the same room: one after the other
+        try:
+            if s.asleep and not await self.wake(s):
+                raise RuntimeError("did not wake")
+            if not await self.deliver(s, text):
+                raise RuntimeError("not played")
+            log.info("duo: message from %s delivered to %s", frm, to)
+        except Exception as e:   # noqa: BLE001
+            log.warning("duo: message from %s to %s not delivered now (%r): kept for later", frm, to, e)
+            self.queue(frm, to, text)
+
+    # ---- what each agent is told, and its tools
+    async def context_for(self, s, el):
+        await asyncio.sleep(1.0)
+        if el is None or el.closed:
+            return
+        you = self.other(s.persona)
+        nm, ny = self.name(s.persona), self.name(you)
+        where = ("vous êtes dans la même pièce, vous vous entendez" if self.st.get("mode") == "proche"
+                 else f"{ny} est dans une autre pièce : vous communiquez par la maison, pas à voix haute")
+        lines = [f"[Système] Mode duo actif avec {ny} ({where}). Si on te demande de dire ou de transmettre quelque chose à {ny}, "
+                 f"appelle message_pour avec la phrase exacte que {ny} dira à voix haute, à la première personne, par exemple "
+                 f"« {nm} me dit qu'on doit passer à table. ». Si on vous demande de vous taire ou d'arrêter de parler ensemble, "
+                 "appelle duo avec action=arreter."]
+        failed = [m for m in self.st.get("failed") or [] if m["from"] == s.persona]
+        if failed:
+            lines.append("Ces messages n'ont pas pu être remis à temps, dis-le en une phrase à la personne qui te parle : "
+                         + " ; ".join(f"pour {self.name(m['to'])} : « {m['text']} »" for m in failed))
+            self.st["failed"] = [m for m in self.st["failed"] if m["from"] != s.persona]
+            self.save()
+        await el.send_json({"type": "contextual_update", "text": "\n".join(lines)})
+
+    async def tool(self, name, p, sess):
+        me = getattr(sess, "persona", None) or DEFAULT_PERSONA
+        you = self.other(me, p.get("pour") or p.get("avec") or "")
+        if you is None:
+            return "Il n'y a pas d'autre personnage : tu es seul.", True
+        ny, fem = self.name(you), PERSONAS.get(you, {}).get("fem", False)
+        e = "e" if fem else ""
+        il = "elle" if fem else "il"
+        user = mem_user()
+        o = self.present.get(you)
+        if name == "duo":
+            action = _norm(str(p.get("action") or "etat"))
+            if action.startswith(("arret", "stop", "fin")):
+                if self.task and not self.task.done():
+                    self.task.cancel()
+                was = self.on
+                self.st.update(on=False, mode="")
+                self.save()
+                if was and o is not None and not o.asleep and o.el is None and self.reachable(you):
+                    asyncio.create_task(self.say(you, self.line("stop", you)))
+                log.info("duo: off (asked to %s)", me)
+                return f"Mode duo arrêté : {ny} et toi ne vous parlez plus. Confirme en quelques mots.", False
+            if action.startswith(("comm", "start", "deb")):
+                if self.task and not self.task.done():
+                    return f"Je suis déjà en train d'appeler {ny}.", False
+                if not self.reachable(you):
+                    return (f"{ny} n'est pas joignable : sa montre est éteinte, endormie depuis un moment ou hors ligne. "
+                            f"Dis à {user} qu'il faut d'abord la réveiller."), True
+                if o.asleep:
+                    return f"{ny} dort. Dis à {user} de {'la' if fem else 'le'} réveiller d'abord, puis de redemander.", True
+                if o.el is not None:
+                    return f"{ny} est en pleine conversation. Proposez de réessayer quand {il} aura fini.", True
+                if sess is None or self.present.get(me) is not sess:
+                    return "Ta montre n'a pas la bonne version pour le mode duo.", True
+                self.task = asyncio.create_task(self.handshake(me, time.monotonic()))
+                return (f"C'est parti. Dis seulement, en une phrase courte, que tu vas appeler {ny}, puis arrête de parler : "
+                        "la suite se fait sans toi, la conversation se ferme toute seule."), False
+            state = (f"actif ({'vous êtes proches' if self.st.get('mode') == 'proche' else 'à distance'})" if self.on else "inactif")
+            reach = "réveillé" + e if self.reachable(you) and not o.asleep else "endormi" + e if self.reachable(you) else "hors ligne"
+            return f"Mode duo {state}. {ny} est {reach}.", False
+        if name == "message_pour":
+            text = " ".join(str(p.get("annonce") or p.get("message") or "").split())[:400]
+            if not text:
+                return "il manque la phrase à dire (annonce)", True
+            if not self.on:
+                return (f"Le mode duo n'est pas actif : le message n'est pas transmis. Dis à {user} de vous demander d'abord "
+                        "de parler ensemble (« parlez ensemble »), quand vous êtes tous les deux réveillés."), True
+            if not self.reachable(you) or (o.asleep and time.monotonic() - o.asleep_at > self.grace_s):
+                self.queue(me, you, text)
+                return (f"PAS REMIS : {ny} dort et sa montre est hors ligne. Je garde le message, {il} le dira à son réveil. "
+                        f"Dis-le franchement à {user}."), True
+            if o.asleep and self.night():
+                self.queue(me, you, text)
+                return (f"PAS REMIS : {ny} dort et c'est la nuit, on ne {'la' if fem else 'le'} réveille pas. "
+                        f"{il.capitalize()} le dira à son réveil. Dis-le à {user}."), True
+            asyncio.create_task(self.send_message(me, you, text, time.monotonic()))
+            if self.st.get("mode") == "proche" and not o.asleep:
+                return f"Transmis : {ny} ({il}) le dira à voix haute juste après toi. Annonce-le en quelques mots.", False
+            return (f"Transmis : {ny} ({il}) " + ("se réveille et le dit" if o.asleep else "le dit") + " à voix haute, là où "
+                    f"{il} se trouve. Confirme en quelques mots."), False
+        return f"outil inconnu : {name}", True
+
+
+DUO = DuoManager()
+
 
 if __name__ == "__main__":
     main()
