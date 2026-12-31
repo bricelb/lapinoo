@@ -719,7 +719,8 @@ class Session:
             await DUO.user_turn(self)
             self.sleeping = self.asleep = False
             self.muted = False
-            await self.open_conversation()
+            # a scene waits for his answer: no greeting, the agent listens and hands it on
+            await self.open_conversation(first_message="" if DUO.awaiting() else None)
         elif t == "close":
             self.bye = True
             await self.close_conversation("closed on the watch")
@@ -1731,9 +1732,11 @@ YEETI_LONG_EN = {
 }
 PERSONAS = {
     "lapinou": {"fr": (GREET_SHORT, GREET_MEDIUM, GREET_LONG), "en": (GREET_SHORT_EN, GREET_MEDIUM_EN, GREET_LONG_EN),
-                "head": "Et avec ma tête de lapin bien remplie", "name": "Lapinou", "fem": False},
+                "head": "Et avec ma tête de lapin bien remplie", "name": "Lapinou", "fem": False, "anims": True,
+                "traits": "un petit lapin en peluche, espiègle, gourmand de carottes, enthousiaste et un peu gaffeur"},
     "yeeti": {"fr": (YEETI_SHORT, YEETI_MEDIUM, YEETI_LONG), "en": (YEETI_SHORT_EN, YEETI_MEDIUM_EN, YEETI_LONG_EN),
-              "head": "Et avec ma bibliothèque dans la tête", "name": "Yeeti", "fem": True},
+              "head": "Et avec ma bibliothèque dans la tête", "name": "Yeeti", "fem": True, "anims": False,
+              "traits": "une petite créature en peluche aux lunettes rondes, posée, très cultivée, tendre et pince-sans-rire"},
 }
 DEFAULT_PERSONA = env("DEFAULT_PERSONA", "lapinou")
 
@@ -2017,6 +2020,27 @@ def heard_match(ref_pcm, heard_rms):
     return ok, round(best, 2), round(level, 1)
 
 
+SCENE_GENRES = {
+    "histoire": "une histoire courte racontée à deux voix, avec un vrai début, un rebondissement et une fin ; à un moment clé, "
+                "demandez à l'auditeur ce qui doit arriver ensuite (deux ou trois choix), deux fois au plus",
+    "blague": "une ou deux blagues, l'un raconte et l'autre réagit ; drôles pour tous, jamais méchantes",
+    "devinette": "une vraie devinette (« Qu'est-ce qui… ? », « Je suis… qui suis-je ? ») posée à l'auditeur, après une courte mise en "
+                 "scène entre eux deux ; réponse courte et précise, jamais donnée avant qu'il réponde",
+    "enigme": "une énigme à trois : ils cherchent avec l'auditeur, chacun propose une piste, puis on lui demande sa réponse",
+    "quiz": "un quiz de trois questions, une à la fois, posées à tour de rôle ; à la troisième réponse, annoncez le score et concluez",
+    "debat": "un petit débat amusant et bienveillant où chacun défend son avis, puis on demande à l'auditeur qui a raison",
+    "bulletin": "un bulletin à deux voix : la météo du jour et deux ou trois nouvelles du jour, vérifiées avec get_news et web_search",
+    "nouvelles": "ils se racontent deux ou trois vraies nouvelles du jour, vérifiées avec get_news, et les commentent",
+    "anecdote": "une anecdote vraie et étonnante (science, histoire, nature), vérifiée avec web_search, que l'un raconte à l'autre",
+    "gentillesse": "ils se disent des choses gentilles et en disent à l'auditeur, avec sincérité et sans flatterie lourde",
+    "papotage": "ils prennent des nouvelles l'un de l'autre, de leur journée de personnages, avec humour",
+    "libre": "une petite scène au choix, vivante et drôle",
+}
+SCENE_GESTES = ["bravo", "rate", "chante", "danse", "guitare", "rire", "carotte", "bulle", "savon", "jongle", "pompon", "chocolat",
+                "etire", "salut", "gratte", "reverie", "somnole", "mouche", "papillon", "escargot", "flocon", "avion", "ventre",
+                "eternue", "baille", "nouvelan", "trinque", "magie", "cache", "tricot", "grimace", "coccinel", "pianiste"]
+
+
 class DuoManager:
     def __init__(self):
         self.present = {}          # persona -> Session of a watch on a presence link
@@ -2198,6 +2222,7 @@ class DuoManager:
             "stop": ("D'accord, je me tais.", "All right, I'll be quiet."),
             "gone": (f"Oh, {ny} ne répond plus. On se reparlera plus tard.", f"Oh, {ny} isn't answering any more. We'll talk later."),
             "msg_intro": ("J'ai un message pour toi.", "I have a message for you."),
+            "trou": ("Oh, j'ai un petit trou de mémoire. On réessaiera dans un instant !", "Oops, my mind went blank. Let's try again in a moment!"),
         }
         return L[what][1 if en else 0]
 
@@ -2315,6 +2340,188 @@ class DuoManager:
             log.warning("duo: message from %s to %s not delivered now (%r): kept for later", frm, to, e)
             self.queue(frm, to, text)
 
+    # ---- theatre: the scenes the two characters play together (same room only)
+    def awaiting(self):
+        """a scene has asked the user something and waits for his answer"""
+        sc = self.st.get("scene")
+        return bool(self.on and sc and sc.get("question")
+                    and time.time() - sc.get("at", 0) < float(env("DUO_ANSWER_MIN", "15")) * 60)
+
+    def brief(self, genre, sujet, first, second, sc=None, answer=None):
+        en = mem_lang() == "en"
+        user = mem_user()
+        P = lambda k: PERSONAS.get(k, {})
+        anim = [k for k in (first, second) if P(k).get("anims")]
+        now = _gdt.datetime.now(_TZ)
+        lines = [
+            "Écris la prochaine partie d'une scène." if sc else "Écris une nouvelle scène.",
+            f"Personnages : {self.name(first)}, {P(first).get('traits', '')} ; {self.name(second)}, {P(second).get('traits', '')}. "
+            f"Ils sont chacun sur leur montre, dans la même pièce que {user}, qui les écoute.",
+            f"Date et heure : {now.strftime('%A %d %B %Y, %H:%M')} ({env('HOME_CITY', '') or 'ville non précisée'}).",
+            f"Genre : {genre} : {SCENE_GENRES.get(genre, SCENE_GENRES['libre'])}",
+            f"Sujet : {sujet}" if sujet else "Sujet : au choix, original et varié.",
+            f"{self.name(first)} parle en premier." if not sc else "",
+            (f"Seul {self.name(anim[0])} a des gestes (champ geste, sinon vide) : " + ", ".join(SCENE_GESTES) + "."
+             if anim else "Aucun personnage n'a de gestes : laisse geste vide."),
+            "Langue : anglais." if en else "Langue : français.",
+        ]
+        if sc:
+            lines.append("La scène jusqu'ici :\n" + "\n".join(sc.get("dit") or []))
+            q = sc.get("question") or {}
+            lines.append(f"{self.name(q.get('qui', first))} a demandé à {user} : « {q.get('texte', '')} »"
+                         + (f" (réponse attendue : {q['reponse']})" if q.get("reponse") else ""))
+            lines.append(f"{user} a répondu : « {answer} ». Commencez par réagir à sa réponse (juste : geste bravo ; "
+                         "fausse : geste rate, puis la bonne réponse avec gentillesse), puis continuez ou concluez.")
+        return "\n".join(x for x in lines if x)
+
+    async def write(self, brief):
+        """the scene, from the writer agent (an ElevenLabs text-only agent that may search the web first)"""
+        aid = env("ELEVENLABS_AGENT_ID_DUO")
+        if not aid:
+            raise RuntimeError("no writer agent (ELEVENLABS_AGENT_ID_DUO)")
+        url = await signed_url(_session(), aid)
+        t0 = time.monotonic()
+        async with _session().ws_connect(url, heartbeat=20, timeout=aiohttp.ClientWSTimeout(ws_close=5)) as ws:
+            await ws.send_json({"type": "conversation_initiation_client_data",
+                                "conversation_config_override": {"conversation": {"text_only": True}}})
+            await ws.send_json({"type": "user_message", "text": brief})
+            while True:
+                left = float(env("DUO_WRITER_S", "90")) - (time.monotonic() - t0)
+                if left <= 0:
+                    raise RuntimeError("the writer took too long")
+                msg = await ws.receive(timeout=left)
+                if msg.type != aiohttp.WSMsgType.TEXT:
+                    raise RuntimeError(f"writer link closed ({msg.type})")
+                m = json.loads(msg.data)
+                t = m.get("type")
+                if t == "ping":
+                    await ws.send_json({"type": "pong", "event_id": (m.get("ping_event") or {}).get("event_id")})
+                elif t == "client_tool_call":
+                    c = m.get("client_tool_call") or {}
+                    name = c.get("tool_name")
+                    log.info("duo writer: %s %s", name, c.get("parameters"))
+                    if name in ("web_search", "get_news"):
+                        res, err = await run_server_tool(name, c.get("parameters"))
+                    else:
+                        res, err = f"outil inconnu : {name}", True
+                    await ws.send_json({"type": "client_tool_result", "tool_call_id": c.get("tool_call_id"),
+                                        "result": res, "is_error": err})
+                elif t == "agent_response":
+                    text = (m.get("agent_response_event") or {}).get("agent_response", "")
+                    i, j = text.find("{"), text.rfind("}")
+                    if i < 0 or j < i:
+                        continue   # "je cherche…" before a search
+                    try:
+                        sc = json.loads(text[i:j + 1])
+                    except ValueError as e:
+                        raise RuntimeError(f"the writer's scene is not JSON: {e}: {text[:200]}")
+                    log.info("duo writer: scene in %.1f s", time.monotonic() - t0)
+                    return sc
+
+    def who(self, name, pair):
+        n = _norm(str(name or ""))
+        for k in pair:
+            if n and (n in k or n in _norm(self.name(k)) or _norm(self.name(k)) in n):
+                return k
+        return None
+
+    async def gesture(self, persona, name, params=None):
+        s = self.present.get(persona)
+        if s is not None and not s.dev.closed and PERSONAS.get(persona, {}).get("anims"):
+            await s.to_watch({"type": "tool", "id": "duo", "name": name, "params": params or {}})
+
+    async def decor(self, pair, genre, on):
+        tool = "mode_histoire" if genre in ("histoire", "conte") else "mode_jeu" if genre in ("devinette", "quiz", "enigme") else None
+        if tool:
+            for k in pair:
+                await self.gesture(k, tool, {"actif": on})
+
+    async def scene(self, me, genre, sujet, talker=None, since=0.0, answer=None):
+        you = self.other(me)
+        pair = (me, you)
+        old = self.st.get("scene") if answer is not None else None
+        if old:
+            pair, genre, sujet = (old["pair"][0], old["pair"][1]), old["genre"], old.get("sujet", "")
+        try:
+            if talker is not None and answer is not None:   # his answer is handed on: nothing more to say there
+                await asyncio.sleep(1.0)
+                if talker.el is not None:
+                    await talker.close_conversation("the scene goes on")
+                    await talker.to_watch({"type": "end"})
+            elif talker is not None:
+                await self.finish_conversation(talker, since)
+            sc = await self.write(self.brief(genre, sujet, pair[0], pair[1], old, answer))
+            said = list(old.get("dit") or [])[-30:] if old else []
+            lines = []
+            for r in sc.get("repliques") or []:
+                k = self.who(r.get("qui"), pair)
+                text = " ".join(str(r.get("texte") or "").split())[:500]
+                if k and text:
+                    lines.append((k, text, str(r.get("geste") or "").strip().lower()))
+            q = sc.get("question") or None
+            qk = self.who((q or {}).get("qui"), pair) if q else None
+            if q and qk and str(q.get("texte") or "").strip():
+                lines.append((qk, " ".join(str(q["texte"]).split())[:500], ""))
+            else:
+                q = None
+            if not lines:
+                raise RuntimeError("an empty scene")
+            gate = asyncio.Semaphore(3)
+
+            async def _tts(k, text):
+                async with gate:
+                    return await self.tts(k, text)
+            verdict = _norm(str(sc.get("verdict") or "")) if old else ""
+            if verdict in ("juste", "faux"):   # the character with animations celebrates or commiserates first
+                g = "bravo" if verdict == "juste" else "rate"
+                if PERSONAS.get(lines[0][0], {}).get("anims"):
+                    lines[0] = (lines[0][0], lines[0][1], g)
+                else:
+                    for k in pair:
+                        if PERSONAS.get(k, {}).get("anims"):
+                            await self.gesture(k, g)
+            pcm = [asyncio.create_task(_tts(k, text)) for k, text, _ in lines]
+            if not old:
+                await self.decor(pair, genre, True)
+            try:
+                for (k, text, geste), job in zip(lines, pcm):
+                    if not self.reachable(k) or self.present[k].asleep:
+                        raise RuntimeError(f"{k} is gone")
+                    audio = await job
+                    if geste in ("bravo", "rate"):
+                        await self.gesture(k, geste)
+                    elif geste in SCENE_GESTES:
+                        await self.gesture(k, "spectacle", {"quoi": geste})
+                    if not await self.say(k, text, audio):
+                        raise RuntimeError(f"{k}'s line did not play")
+                    said.append(f"{self.name(k)} : {text}")
+                    await asyncio.sleep(0.25)
+            finally:
+                for job in pcm:
+                    job.cancel()
+            if q and not sc.get("fin"):
+                self.st["scene"] = {"pair": list(pair), "genre": genre, "sujet": sujet, "dit": said[-30:], "at": time.time(),
+                                    "question": {"qui": qk, "texte": q.get("texte"), "reponse": q.get("reponse") or ""}}
+                log.info("duo: scene waits for the answer to: %s", q.get("texte"))
+            else:
+                self.st.pop("scene", None)
+                await self.decor(pair, genre, False)
+                log.info("duo: scene over (%d lines)", len(said))
+            self.save()
+        except asyncio.CancelledError:
+            log.info("duo: scene stopped")
+            if not self.awaiting():
+                await self.decor(pair, genre, False)
+            raise
+        except Exception as e:   # noqa: BLE001
+            log.error("duo: scene failed: %r", e)
+            self.st.pop("scene", None)
+            self.save()
+            await self.decor(pair, genre, False)
+            k = next((k for k in pair if self.reachable(k) and not self.present[k].asleep), None)
+            if k:
+                await self.say(k, self.line("trou", k))
+
     # ---- what each agent is told, and its tools
     async def context_for(self, s, el):
         await asyncio.sleep(1.0)
@@ -2328,6 +2535,16 @@ class DuoManager:
                  f"appelle message_pour avec la phrase exacte que {ny} dira à voix haute, à la première personne, par exemple "
                  f"« {nm} me dit qu'on doit passer à table. ». Si on vous demande de vous taire ou d'arrêter de parler ensemble, "
                  "appelle duo avec action=arreter."]
+        if self.st.get("mode") == "proche":
+            lines.append(f"Vous pouvez jouer des scènes à deux, {ny} et toi : si on vous demande une histoire, des blagues, une devinette, "
+                         "une énigme, un quiz, un débat, le bulletin du jour, des nouvelles, une anecdote, des mots gentils ou de papoter "
+                         "« tous les deux » (ou « racontez-moi… », « faites-moi… »), appelle duo avec action=scene, le genre et le sujet "
+                         "s'il y en a un.")
+        if self.awaiting():
+            q = self.st["scene"]["question"]
+            lines.append(f"Une scène à deux est en pause : {self.name(q['qui'])} vient de demander à {mem_user()} : « {q['texte']} ». "
+                         "S'il y répond, appelle tout de suite duo avec action=reponse et texte = sa réponse telle quelle, sans rien dire "
+                         "avant et sans dire si c'est juste. S'il parle d'autre chose, réponds-lui normalement.")
         failed = [m for m in self.st.get("failed") or [] if m["from"] == s.persona]
         if failed:
             lines.append("Ces messages n'ont pas pu être remis à temps, dis-le en une phrase à la personne qui te parle : "
@@ -2353,6 +2570,7 @@ class DuoManager:
                     self.task.cancel()
                 was = self.on
                 self.st.update(on=False, mode="")
+                self.st.pop("scene", None)
                 self.save()
                 if was and o is not None and not o.asleep and o.el is None and self.reachable(you):
                     asyncio.create_task(self.say(you, self.line("stop", you)))
@@ -2373,6 +2591,39 @@ class DuoManager:
                 self.task = asyncio.create_task(self.handshake(me, time.monotonic()))
                 return (f"C'est parti. Dis seulement, en une phrase courte, que tu vas appeler {ny}, puis arrête de parler : "
                         "la suite se fait sans toi, la conversation se ferme toute seule."), False
+            if action.startswith(("scen", "jou", "theat")):
+                genre = _norm(str(p.get("genre") or "libre")).replace("é", "e")
+                genre = genre if genre in SCENE_GENRES else "libre"
+                if not self.on:
+                    return (f"Le mode duo n'est pas actif. Dis à {user} de vous demander d'abord de parler ensemble "
+                            "(« parlez ensemble »), quand vous êtes tous les deux réveillés."), True
+                if self.st.get("mode") != "proche":
+                    return (f"{ny} est dans une autre pièce : les scènes à deux se jouent seulement quand vous vous entendez. "
+                            f"Dis à {user} de rapprocher les montres, puis de redire « parlez ensemble »."), True
+                if not self.reachable(you) or o.asleep:
+                    return f"{ny} n'est pas réveillé{e}. Dis à {user} de {'la' if fem else 'le'} réveiller d'abord.", True
+                if o.el is not None:
+                    return f"{ny} est en pleine conversation. Proposez de réessayer quand {il} aura fini.", True
+                if self.task and not self.task.done():
+                    self.task.cancel()
+                self.st.pop("scene", None)
+                self.task = asyncio.create_task(self.scene(me, genre, str(p.get("sujet") or "").strip()[:200],
+                                                           sess, time.monotonic()))
+                return (f"C'est parti. Dis seulement une phrase très courte (« Avec plaisir ! »), puis tais-toi : {ny} et toi "
+                        "allez jouer la scène, la conversation se ferme toute seule."), False
+            if action.startswith(("rep", "answer")):
+                if not self.awaiting():
+                    return "Aucune question n'attend de réponse. Réponds normalement.", True
+                answer = " ".join(str(p.get("texte") or "").split())[:300]
+                if not answer:
+                    return "il manque sa réponse (texte)", True
+                if self.task and not self.task.done():
+                    self.task.cancel()
+                sc = self.st["scene"]
+                self.task = asyncio.create_task(self.scene(sc["pair"][0], sc["genre"], sc.get("sujet", ""), sess,
+                                                           time.monotonic(), answer=answer))
+                return ("Bien reçu. Ne dis rien du tout (surtout pas si c'est juste ou faux) : la scène reprend toute seule, "
+                        "la conversation se ferme."), False
             state = (f"actif ({'vous êtes proches' if self.st.get('mode') == 'proche' else 'à distance'})" if self.on else "inactif")
             reach = "réveillé" + e if self.reachable(you) and not o.asleep else "endormi" + e if self.reachable(you) else "hors ligne"
             return f"Mode duo {state}. {ny} est {reach}.", False

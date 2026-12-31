@@ -62,6 +62,16 @@ docker exec -i claude-avatar-relay python - < ../tools/duo_tools.py     # --remo
   dit tout de suite qu'il n'est pas remis.
 - **Tour de parole.** Le relais dit lui-même chaque réplique avec la voix du personnage (synthèse ElevenLabs, voix lue
   sur son agent) et attend que la montre ait fini de la jouer (`played`) avant la suivante.
+- **Théâtre (dans la même pièce).** « Racontez-moi une histoire tous les deux », « faites-moi un quiz », une devinette,
+  une énigme, un débat, des blagues, le bulletin du jour, des nouvelles, une anecdote, des mots gentils : le relais fait
+  écrire la scène par un agent texte ElevenLabs (le « scénariste », qui vérifie les faits sur le web), puis la fait jouer
+  réplique par réplique. Lapinou ajoute ses gestes (hochet, moue, numéros). Quand la scène pose une question, on y
+  répond en appuyant sur le bouton d'une des deux montres ; la scène reprend selon la réponse (15 min au plus,
+  `DUO_ANSWER_MIN`). Le scénariste se crée une fois, et son id va dans `.env` (`ELEVENLABS_AGENT_ID_DUO`) :
+
+  ```bash
+  docker exec -i claude-avatar-relay python - --writer < ../tools/duo_tools.py
+  ```
 - **L'utilisateur d'abord.** Un appui sur le bouton d'une montre arrête le duo et ouvre une conversation normale.
 - L'état (actif, proches ou loin, messages en attente) est dans `data/duo.json`.
 - `../tools/duo_sim.py` simule les deux montres pour essayer sans matériel.
