@@ -194,7 +194,8 @@ static void uplink_task(void *arg)
         if (r < 0) s_cancel_pending = true;   // a piece or a marker did not go out: close that sentence
         if (s_cancel_pending && uxQueueMessagesWaiting(s_up) == 0) {
             const char *js = "{\"type\":\"sentence_cancel\"}";
-            if (esp_websocket_client_send_text(s_ws, js, strlen(js), pdMS_TO_TICKS(20000)) >= 0) s_cancel_pending = false;
+            esp_websocket_client_send_text(s_ws, js, strlen(js), pdMS_TO_TICKS(20000));
+            s_cancel_pending = false;   // even if it failed: the link is broken then, and the relay starts afresh
         }
         int dt = (int)((esp_timer_get_time() - t0) / 1000);
         if (dt > s_st_up_max) s_st_up_max = dt;
@@ -857,6 +858,7 @@ static void session_close(const char *why)
     esp_websocket_client_stop(s_ws);
     audio_play_flush();
     xQueueReset(s_up);   // voice not sent yet belongs to this conversation
+    s_cancel_pending = false;   // nothing queued any more: a pending cancel would mute the next conversation
     g_link_state = LINK_OFFLINE;
     audio_cue(false);
     s_last_activity = esp_timer_get_time();   // the 3 min before sleeping start now
