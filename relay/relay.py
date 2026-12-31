@@ -2230,7 +2230,9 @@ class DuoManager:
             "probe2": (f"Youhou, {ny} ! Tu m'entends, tout près de toi ?", f"Yoo-hoo, {ny}! Can you hear me, right next to you?"),
             "near_yes": (f"Oui, {ny}, je t'entends très bien ! Nous sommes tout près l'un de l'autre.",
                          f"Yes, {ny}, I can hear you very well! We're right next to each other."),
-            "near_ok": ("Chouette ! On va pouvoir s'amuser à deux.", "Great! We can have fun together."),
+            "near_ok": (f"Chouette ! On va pouvoir s'amuser à deux. {mem_user()}, appuie sur mon bouton et choisis : une histoire, "
+                        "une devinette, un quiz ou des blagues ?",
+                        f"Great! We can have fun together. {mem_user()}, press my button and choose: a story, a riddle, a quiz or jokes?"),
             "far_reply": (f"{ny} m'appelle, mais je ne l'entends pas : nous sommes loin l'un de l'autre. Je reste joignable par la maison.",
                           f"{ny} is calling me, but I can't hear {'her' if fem_y else 'him'}: we're far apart. I can still get messages."),
             "far_ok": (f"{ny} est loin, mais {'elle' if fem_y else 'il'} m'a répondu. Je peux {'lui'} transmettre tes messages : dis-moi « dis à {ny} que… ».",
@@ -2250,6 +2252,9 @@ class DuoManager:
         try:
             speaker = self.present[me]
             await self.finish_conversation(speaker, since)
+            o = self.present.get(you)
+            if o is not None and o.asleep and not await self.wake(o):   # fell asleep a moment ago: Wi-Fi still on
+                raise RuntimeError(f"{you} did not wake up")
             near, tries = False, []
             for probe in ("probe1", "probe2"):
                 listener = self.present.get(you)
@@ -2291,6 +2296,8 @@ class DuoManager:
             raise
         except Exception as e:   # noqa: BLE001
             log.error("duo: handshake failed: %r", e)
+            if self.reachable(me) and not self.present[me].asleep:
+                await self.say(me, self.line("gone", me, you))
 
     # ---- messages
     async def deliver(self, s, text, intro=False):
@@ -2598,8 +2605,9 @@ class DuoManager:
                 if not self.reachable(you):
                     return (f"{ny} n'est pas joignable : sa montre est éteinte, endormie depuis un moment ou hors ligne. "
                             f"Dis à {user} qu'il faut d'abord la réveiller."), True
-                if o.asleep:
-                    return f"{ny} dort. Dis à {user} de {'la' if fem else 'le'} réveiller d'abord, puis de redemander.", True
+                if o.asleep and time.monotonic() - o.asleep_at > self.grace_s:   # (asked for: woken even at night)
+                    return (f"{ny} dort profondément (sa montre a coupé le Wi-Fi). Dis à {user} d'appuyer sur son bouton pour "
+                            f"{'la' if fem else 'le'} réveiller, puis de redemander ici."), True
                 if o.el is not None:   # (a conversation left open on the other watch: the user is talking here)
                     await self.one_at_a_time(sess)
                 if sess is None or self.present.get(me) is not sess:
