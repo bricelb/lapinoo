@@ -10,6 +10,7 @@ void net_sleep(void);           // close the conversation and turn Wi-Fi off
 void net_power_off(void);      // close everything now (deep sleep follows)
 void net_wake(void);            // Wi-Fi back on (strongest access point), open a conversation (the relay greets)
 bool net_session_active(void);
+bool net_duo_busy(void);
 bool net_user_talking(void);
 bool net_lang_en(void);
 bool net_portal_wants_phrase(void);  // the setup network just opened: say the "can't connect" phrase

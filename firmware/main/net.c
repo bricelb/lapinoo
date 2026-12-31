@@ -368,7 +368,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
         char hello[200];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 3.3\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"boot\":%u,\"rssi\":%d,\"presence\":1,\"converse\":1,\"asleep\":%d,\"open\":%d}",
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 3.4\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"boot\":%u,\"rssi\":%d,\"presence\":1,\"converse\":1,\"asleep\":%d,\"open\":%d}",
                          (unsigned)boot_id(), ap.rssi, s_asleep ? 1 : 0, s_session ? 1 : 0);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;
@@ -389,7 +389,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         ESP_LOGW(TAG, "websocket error (handshake status %d)", d ? d->error_handle.esp_ws_handshake_status_code : 0);
         break;
     case WEBSOCKET_EVENT_DATA:
-        if (d->op_code == 0x1 || d->op_code == 0x2) s_rx_t = esp_timer_get_time();   // the relay is using the link
+        if (d->op_code == 0x2) s_rx_t = esp_timer_get_time();   // speech from the relay (a duo line, a message, an answer)
         if (d->op_code == 0x2 || (d->op_code == 0x0 && !txt)) {          // binary (or its continuation)
             {   // ADPCM blocks: the header opens each message, continuations go on with the same state
                 static adpcm_state_t dec;
@@ -959,6 +959,8 @@ void net_wake(void)
 }
 
 bool net_session_active(void) { return s_session; }
+// the relay has used the link in the last 2 min (a duo scene, a message): no surprises meanwhile
+bool net_duo_busy(void) { return s_rx_t && esp_timer_get_time() - s_rx_t < 120000000LL; }
 int64_t net_last_activity(void) { return s_last_activity; }
 void net_ring(void)
 {
