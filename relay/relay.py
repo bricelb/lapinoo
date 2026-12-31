@@ -136,9 +136,9 @@ def parse_rate(fmt: str) -> int:
         return 0
 
 
-async def signed_url(session: aiohttp.ClientSession) -> str:
+async def signed_url(session: aiohttp.ClientSession, agent_id: str = "") -> str:
     async with session.get(f"{API}/v1/convai/conversation/get-signed-url",
-                           params={"agent_id": env("ELEVENLABS_AGENT_ID")},
+                           params={"agent_id": agent_id or env("ELEVENLABS_AGENT_ID")},
                            headers={"xi-api-key": env("ELEVENLABS_API_KEY")}) as r:
         body = await r.json(content_type=None)
         if r.status != 200 or "signed_url" not in body:
@@ -168,6 +168,8 @@ class Session:
 
     def __init__(self, dev, http):
         self.dev, self.http = dev, http
+        self.persona = DEFAULT_PERSONA   # the watch's character (see PERSONAS), chosen from its hello in handle_ws
+        self.early = []             # messages handle_ws read before the uplink started (the hello)
         self.el = None              # current ElevenLabs websocket, None when idle
         self.last_user_text, self.last_user_at = "", 0.0
         self.el_task = None
@@ -247,7 +249,7 @@ class Session:
             return
         self.opening = True
         try:
-            url = await signed_url(self.http)
+            url = await signed_url(self.http, agent_for(self.persona))
             self.el = await self.http.ws_connect(url, heartbeat=20, max_msg_size=8 << 20)
         except Exception as e:  # noqa: BLE001
             log.error("ElevenLabs connect failed: %s", e)
@@ -259,7 +261,7 @@ class Session:
         init = {"type": "conversation_initiation_client_data"}
         ctx = None
         if first_message is None and env("VARIED_GREETING", "1") == "1":
-            first_message, tier, gap = pick_greeting()
+            first_message, tier, gap = pick_greeting(self.persona)
             ctx = asyncio.create_task(start_context(tier, gap))
         lang = mem_lang()   # the language the current user last spoke (memory), French by default
         over = {}
@@ -323,15 +325,21 @@ class Session:
             self.tail_task.cancel()
         self.pending.clear()
         await el.close()
-        note_conversation_end()
+        note_conversation_end(self.persona)
         self.idle_since = time.monotonic()
         self.preroll.clear(); self.loud = 0
         if not self.dev.closed:
             await self.set_state("sleeping" if self.sleeping else "idle")
 
     # ---- watch -> relay ----
-    async def uplink(self):
+    async def incoming(self):
+        while self.early:
+            yield self.early.pop(0)
         async for msg in self.dev:
+            yield msg
+
+    async def uplink(self):
+        async for msg in self.incoming():
             self.last_rx = time.monotonic()
             if msg.type == aiohttp.WSMsgType.BINARY:
                 await self.on_audio(adpcm_decode(msg.data) if self.codec == "adpcm" else msg.data)
@@ -724,7 +732,7 @@ def rms(frame: bytes) -> int:
     return int((sum(x * x for x in a) / len(a)) ** 0.5)
 
 
-PARKED = None   # a Session whose watch dropped off without a goodbye, waiting for it (RESUME_S)
+PARKED = {}   # per character: a Session whose watch dropped off without a goodbye, waiting for it (RESUME_S)
 
 
 async def handle_ws(request: web.Request) -> web.WebSocketResponse:
@@ -737,14 +745,29 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
     dev = web.WebSocketResponse(heartbeat=20, max_msg_size=1 << 20)
     await dev.prepare(request)
     log.info("watch connected from %s", request.headers.get("CF-Connecting-IP", request.remote))
-    global PARKED
-    s, PARKED = PARKED, None
+    # which character this watch is: ?persona= on its URL, else from its hello (PERSONA_BY_FW), read before
+    # anything is opened so the greeting comes from the right agent; the hello is handed on to the uplink
+    early, persona = [], persona_for(request.query.get("persona", ""), "")
+    try:
+        first = await dev.receive(timeout=float(env("HELLO_WAIT_S", "2.5")))
+        early.append(first)
+        if first.type == aiohttp.WSMsgType.TEXT and not request.query.get("persona"):
+            m = json.loads(first.data)
+            if m.get("type") == "hello":
+                persona = persona_for("", str(m.get("fw", "")))
+    except (asyncio.TimeoutError, ValueError, AttributeError, RuntimeError):
+        pass
+    log.info("character: %s", persona)
+    s = PARKED.pop(persona, None)
     if s is not None and s.el is not None and not s.el.closed:
+        s.early = early
         await s.resume(dev)          # back after a Wi-Fi drop: same conversation, no new greeting
     else:
         if s is not None:
             await s.close_conversation("watch gone")
         s = Session(dev, request.app["http"])
+        s.persona = persona
+        s.early = early
         if env("GREET_ON_CONNECT", "1") == "1":
             await s.open_conversation()  # the agent's own first message greets the user
         else:
@@ -765,14 +788,16 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
             # the link dropped without a goodbye (Wi-Fi): keep the conversation, so a game or a story
             # goes on when the watch comes back; given up after RESUME_S
             s.parked_at = time.monotonic()
-            PARKED = s
+            old = PARKED.get(s.persona)
+            if old is not None and old is not s and old.el is not None:
+                asyncio.create_task(old.close_conversation("replaced by a newer drop"))
+            PARKED[s.persona] = s
             log.info("watch dropped: keeping the conversation %.0f s for it to come back", resume_s)
 
             async def give_up(sess=s):
                 await asyncio.sleep(resume_s)
-                global PARKED
-                if PARKED is sess:
-                    PARKED = None
+                if PARKED.get(sess.persona) is sess:
+                    del PARKED[sess.persona]
                     if sess.el_task:
                         sess.el_task.cancel()
                     await sess.close_conversation("watch gone, not back")
@@ -1323,7 +1348,7 @@ DAV_TOOLS = {"agenda", "lister_calendriers", "chercher_contact"}
 
 
 # ---------------------------------------------------------------- what Lapinou can do (built from what is configured)
-def capabilities():
+def capabilities(persona=None):
     parts = ["Sur la montre, je peux régler le volume, m'endormir, te donner l'heure, lancer des minuteurs et programmer des réveils, "
              "et je raccroche quand tu me dis au revoir."]
     if any(os.environ.get(k) for k in ("TAVILY_API_KEY", "BRAVE_SEARCH_API_KEY", "BRAVE_API_KEY", "EXA_API_KEY")):
@@ -1337,7 +1362,7 @@ def capabilities():
     if ZOE_IPS:
         parts.append(f"Je pilote aussi tes {len(ZOE_IPS)} cadres Zoetrope : créer ou animer une image, un portrait, leur faire dire "
                      "une phrase, le diaporama, la veille et le verrou.")
-    parts.append("Et avec ma tête de lapin bien remplie, je peux aussi discuter, expliquer, traduire, t'aider à écrire, "
+    parts.append(PERSONAS.get(persona or DEFAULT_PERSONA, PERSONAS[DEFAULT_PERSONA])["head"] + ", je peux aussi discuter, expliquer, traduire, t'aider à écrire, "
                  "raconter une histoire ou une blague, en français ou en anglais.")
     parts.append("Exemples : « mets un minuteur de dix minutes », « quoi de neuf dans l'IA aujourd'hui ? », "
                  "« qu'est-ce que j'ai demain dans mon agenda ? », « lis-moi mes emails non lus ».")
@@ -1454,7 +1479,7 @@ async def zoetrope_tool(p):
 async def run_server_tool(name, params, sess=None):
     p = params or {}
     if name == "mes_capacites":
-        return capabilities(), False
+        return capabilities(getattr(sess, "persona", None)), False
     if name in MEMORY_TOOLS:
         return memory_tool(name, p)
     if name in MAIL_TOOLS or name in DAV_TOOLS:
@@ -1572,38 +1597,104 @@ GREET_LONG_EN = {
         "Shh, it's Lapinou... {nom}, is that you, at this hour?",
     ],
 }
-_greet = {"last_end": 0.0, "recent": []}
+# ---- characters: each watch can have its own (agent, greetings), chosen from its hello's "fw" by PERSONA_BY_FW
+# (for example PERSONA_BY_FW=avatar-fw=yeeti), or by ?persona= on the watch's URL. A character's agent is
+# ELEVENLABS_AGENT_ID_<NAME> (ELEVENLABS_AGENT_ID when unset). People's memory (memoire.json) is shared.
+YEETI_SHORT = ["Oui ?", "Je t'écoute.", "Mmh ?", "Oui, {nom} ?", "Dis-moi.", "Toujours là.", "Me revoici.",
+               "Antennes dressées.", "Quoi d'autre ?", "Je suis tout ouïe.", "Encore une question ? J'adore ça.", "Vas-y, je t'écoute."]
+YEETI_MEDIUM = ["Re-bonjour !", "Hello {nom} !", "Que puis-je faire pour toi ?", "Ah, te revoilà ! Je t'écoute.",
+                "J'ai posé mon livre. Qu'est-ce qu'il te faut ?", "Mes antennes sont tout à toi.",
+                "{nom} ! J'étais justement plongée dans un vieil atlas. Dis-moi tout.", "Te revoilà. On reprend ?",
+                "Je remets mes lunettes et je suis à toi.", "Bonjour à nouveau ! Que veux-tu savoir ?"]
+YEETI_LONG = {
+    "matin": ["Bonjour, c'est Yeeti ! C'est bien toi, {nom} ?", "Bonjour ! C'est Yeeti, déjà le nez dans un livre. C'est toi, {nom} ?",
+              "Bonjour, c'est Yeeti. {nom}, c'est toi ? Bien dormi ?"],
+    "jour": ["Bonjour, c'est Yeeti ! C'est bien toi, {nom} ?", "Hello, c'est Yeeti ! Ça fait un moment. C'est toi, {nom} ?",
+             "Ah, c'est Yeeti, antennes en éveil. C'est bien {nom} que j'entends ?"],
+    "soir": ["Bonsoir, c'est Yeeti ! C'est bien toi, {nom} ?", "Bonsoir, c'est Yeeti. {nom}, c'est toi ? Belle journée ?",
+             "Bonsoir ! C'est Yeeti, sous ma lampe de lecture. C'est toi, {nom} ?"],
+    "nuit": ["Oh, tu ne dors pas ? C'est Yeeti. C'est bien toi, {nom} ?", "Chut, c'est Yeeti… {nom}, c'est toi, à cette heure-ci ?"],
+}
+YEETI_SHORT_EN = ["Yes?", "I'm listening.", "Mmh?", "Yes, {nom}?", "Tell me.", "Still here.", "Here I am.",
+                  "Antennae up.", "What else?", "I'm all ears.", "Another question? I love those.", "Go ahead, I'm listening."]
+YEETI_MEDIUM_EN = ["Hello again!", "Hello {nom}!", "What can I do for you?", "Ah, you're back! I'm listening.",
+                   "I've put my book down. What do you need?", "My antennae are all yours.", "You're back. Shall we carry on?",
+                   "Let me put my glasses on, and I'm all yours."]
+YEETI_LONG_EN = {
+    "matin": ["Good morning, it's Yeeti! Is that you, {nom}?", "Good morning! It's Yeeti, nose already in a book. Is that you, {nom}?"],
+    "jour": ["Hello, it's Yeeti! Is that you, {nom}?", "Hello, it's Yeeti! It's been a while. Is that you, {nom}?"],
+    "soir": ["Good evening, it's Yeeti! Is that you, {nom}?", "Good evening! It's Yeeti, under my reading lamp. Is that you, {nom}?"],
+    "nuit": ["Oh, you're not asleep? It's Yeeti. Is that you, {nom}?", "Shh, it's Yeeti... {nom}, is that you, at this hour?"],
+}
+PERSONAS = {
+    "lapinou": {"fr": (GREET_SHORT, GREET_MEDIUM, GREET_LONG), "en": (GREET_SHORT_EN, GREET_MEDIUM_EN, GREET_LONG_EN),
+                "head": "Et avec ma tête de lapin bien remplie"},
+    "yeeti": {"fr": (YEETI_SHORT, YEETI_MEDIUM, YEETI_LONG), "en": (YEETI_SHORT_EN, YEETI_MEDIUM_EN, YEETI_LONG_EN),
+              "head": "Et avec ma bibliothèque dans la tête"},
+}
+DEFAULT_PERSONA = env("DEFAULT_PERSONA", "lapinou")
+
+
+def persona_for(name, fw):
+    """the character asked by name, else the one PERSONA_BY_FW gives for this firmware ("prefix=name,..."), else the default"""
+    name = name.strip().lower()
+    if name in PERSONAS:
+        return name
+    for rule in env("PERSONA_BY_FW", "").split(","):
+        prefix, _, who = rule.partition("=")
+        if prefix.strip() and fw.lower().startswith(prefix.strip().lower()) and who.strip().lower() in PERSONAS:
+            return who.strip().lower()
+    return DEFAULT_PERSONA
+
+
+def agent_for(persona):
+    return env(f"ELEVENLABS_AGENT_ID_{persona.upper()}") or env("ELEVENLABS_AGENT_ID")
+
+
 _GREET_STATE = env("GREET_STATE", "/tmp/lapinou_greet.json")
-try:
-    _greet.update(json.load(open(_GREET_STATE)))
-except Exception:   # noqa: BLE001
-    pass
+_greets = {}
 
 
-def note_conversation_end():
+def _gstate(persona):
+    """the persona's last-chat time and recent greetings (the default one keeps GREET_STATE, the others a sibling file)"""
+    if persona not in _greets:
+        path = _GREET_STATE if persona == DEFAULT_PERSONA else _GREET_STATE.replace(".json", f"_{persona}.json")
+        g = {"last_end": 0.0, "recent": [], "path": path}
+        try:
+            g.update({k: v for k, v in json.load(open(path)).items() if k in ("last_end", "recent")})
+        except Exception:   # noqa: BLE001
+            pass
+        _greets[persona] = g
+    return _greets[persona]
+
+
+def note_conversation_end(persona=None):
+    _greet = _gstate(persona or DEFAULT_PERSONA)
     _greet["last_end"] = time.time()
     try:
-        json.dump(_greet, open(_GREET_STATE, "w"))
+        json.dump({k: _greet[k] for k in ("last_end", "recent")}, open(_greet["path"], "w"))
     except Exception:   # noqa: BLE001
         pass
 
 
-def pick_greeting():
+def pick_greeting(persona=None):
+    persona = persona if persona in PERSONAS else DEFAULT_PERSONA
+    _greet = _gstate(persona)
+    short, medium, long_ = PERSONAS[persona]["en" if mem_lang() == "en" else "fr"]
     gap = time.time() - _greet["last_end"] if _greet["last_end"] else 1e9
-    en = mem_lang() == "en"
     if gap < float(env("GREET_SHORT_S", "600")):
-        pool, tier = GREET_SHORT_EN if en else GREET_SHORT, "short"
+        pool, tier = short, "short"
     elif gap < float(env("GREET_LONG_S", "10800")):
-        pool, tier = GREET_MEDIUM_EN if en else GREET_MEDIUM, "medium"
+        pool, tier = medium, "medium"
     else:
         h = _gdt.datetime.now(_TZ).hour
         part = "nuit" if h < 6 or h >= 23 else "matin" if h < 12 else "jour" if h < 18 else "soir"
-        pool, tier = (GREET_LONG_EN if en else GREET_LONG)[part], "long/" + part
+        pool, tier = long_[part], "long/" + part
     choices = [g for g in pool if g not in _greet["recent"]] or pool
     g = _random.choice(choices)
     _greet["recent"] = (_greet["recent"] + [g])[-6:]
     g = g.replace("{nom}", mem_user())
-    log.info("greeting (%s, %.0f s since the last chat): %s", tier, min(gap, 1e7), g)
+    log.info("greeting (%s %s, %.0f s since the last chat): %s", persona, tier, min(gap, 1e7), g)
     return g, tier, gap
 
 
