@@ -780,7 +780,7 @@ static void push_all(void) { lcd_push(0, 0, LCD_W, LCD_H); }
 static void power_off(void)
 {
     ESP_LOGI(TAG, "power off (press the top button to start again)");
-    net_sleep();
+    net_power_off();
     audio_set_volume(0);
     memset(s_fb, 0, FB_W * FB_W * 2);
     lcd_push(0, 0, LCD_W, LCD_H);

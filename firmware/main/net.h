@@ -7,6 +7,7 @@ void net_start(void);
 extern volatile bool g_sleep;        // asleep: no conversation until woken
 extern volatile bool g_wake_req;     // top button pressed while asleep
 void net_sleep(void);           // close the conversation and turn Wi-Fi off
+void net_power_off(void);      // close everything now (deep sleep follows)
 void net_wake(void);            // Wi-Fi back on (strongest access point), open a conversation (the relay greets)
 bool net_session_active(void);
 bool net_user_talking(void);
