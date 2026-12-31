@@ -35,7 +35,7 @@ le reste et ne laisse jamais sortir une clé d'API.
 | Dossier | Contenu |
 |---------|---------|
 | [`firmware/`](firmware/) | firmware ESP-IDF de la montre : compiler, configurer, flasher, carte SD |
-| [`firmware-43c/`](firmware-43c/) | firmware simplifié pour la ESP32-S3-Touch-AMOLED-1.43C (466 px) : moins d'animations, mêmes conversations |
+| [`firmware-43c/`](firmware-43c/) | Yeeti, firmware simplifié pour la ESP32-S3-Touch-AMOLED-1.43C (466 px) : moins d'animations, mêmes conversations |
 | [`relay/`](relay/) | relais Python (aiohttp) en Docker, création de l'agent, client de test |
 | [`tools/`](tools/) | outils de l'agent (`agent_tools.py`), encodeurs d'animation, copie sur la carte SD, banc d'écoute, polices et icônes |
 

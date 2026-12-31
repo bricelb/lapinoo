@@ -1,8 +1,12 @@
-# Firmware Lapinoo simplifié pour la Waveshare ESP32-S3-Touch-AMOLED-1.43C
+# Yeeti : firmware simplifié pour la Waveshare ESP32-S3-Touch-AMOLED-1.43C
 
-Version simplifiée du firmware, pour la montre ronde **ESP32-S3-Touch-AMOLED-1.43C** (AMOLED 466x466). C'est le
-premier firmware de Lapinou, d'où vient celui de la 1.85B (`../firmware`). Il a moins d'animations, mais les mêmes
-conversations à voix haute, par le même relais (`../relay`) et le même agent.
+Version simplifiée du firmware, pour la montre ronde **ESP32-S3-Touch-AMOLED-1.43C** (AMOLED 466x466). Son
+personnage est **Yeeti**, une petite créature qui ne ressemble à aucun animal connu : plus posée que Lapinou et très
+cultivée, avec sa propre voix. Lapinou reste sur la 1.85B (`../firmware`), et les deux montres passent par le même
+relais (`../relay`), chacune avec son agent.
+
+C'est le premier firmware du projet, d'où vient celui de la 1.85B. Il a moins d'animations, mais les mêmes
+conversations à voix haute.
 
 Ce qu'il fait :
 
@@ -20,6 +24,12 @@ Il n'a pas de carte microSD, de scènes (jeu, histoire, peintre, réglages), de 
 voir le tableau des différences dans [`../firmware/README.md`](../firmware/README.md). Les outils que l'agent
 déclare pour la 1.85B seulement (`mode_jeu`, `spectacle`…) reçoivent une erreur de la 43C, sans gêner la conversation.
 
+## Le personnage sur le relais
+
+Le relais choisit le personnage d'après le firmware annoncé par la montre (`"fw":"avatar-fw …"`). Dans son `.env` :
+`PERSONA_BY_FW=avatar-fw=yeeti` et `ELEVENLABS_AGENT_ID_YEETI=…` (voir [`../relay/README.md`](../relay/README.md)).
+Sans ces réglages, la 43C parle avec l'agent par défaut, celui de Lapinou.
+
 ## Plan de la mémoire flash (8 Mo)
 
 | Adresse    | Taille     | Contenu                                                    |
@@ -32,8 +42,10 @@ déclare pour la 1.85B seulement (`mode_jeu`, `spectacle`…) reçoivent une err
 
 ## Pack d'animation 466 px
 
-Le pack n'est pas dans ce dépôt : télécharge `avatar-466.tdv` depuis la
-[release media-43c-v0.1](https://github.com/bricelb/lapinoo/releases/tag/media-43c-v0.1). Il se fabrique avec
+Le pack n'est pas dans ce dépôt : télécharge `avatar-466.tdv`, celui de Yeeti, depuis la
+[release media-43c-yeeti-v0.1](https://github.com/bricelb/lapinoo/releases/tag/media-43c-yeeti-v0.1). Le pack de
+Lapinou en 466 px reste dans la [release media-43c-v0.1](https://github.com/bricelb/lapinoo/releases/tag/media-43c-v0.1)
+et se flashe de la même façon. Un pack se fabrique avec
 `../tools/encode_td.py` (466 px) ; il doit contenir au moins les boucles `neutre`, `attente`, `ecoute`,
 `reflexion`, `parole1`, `parole2`, `endort`, `dodo` et `reveil`.
 
