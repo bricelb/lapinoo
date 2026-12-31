@@ -49,11 +49,11 @@ def tools_for(me, you):
                     "vous dit de vous taire ou d'arrêter (« taisez-vous », « chut tous les deux ») ; action=etat pour savoir si le mode est "
                     "actif et si l'autre est réveillé ; action=scene quand on vous demande de jouer, raconter ou faire quelque chose "
                     "« tous les deux » (histoire, blagues, devinette, énigme, quiz, débat, bulletin du jour, nouvelles, anecdote, mots "
-                    "gentils, papotage) ; action=reponse quand une scène attend la réponse de la personne et qu'elle répond. "
+                    "gentils, papotage), et avec genre=capacites quand on vous demande ce que vous savez faire ensemble ; action=reponse quand une scène attend la réponse de la personne et qu'elle répond. "
                     "Lis la réponse et suis-la.",
                     {"action": S("commencer, arreter, etat, scene ou reponse", enum=["commencer", "arreter", "etat", "scene", "reponse"]),
                      "genre": S("Pour scene : le genre", enum=["histoire", "blague", "devinette", "enigme", "quiz", "debat", "bulletin",
-                                                              "nouvelles", "anecdote", "gentillesse", "papotage", "libre"]),
+                                                              "nouvelles", "anecdote", "gentillesse", "papotage", "capacites", "libre"]),
                      "sujet": S("Pour scene, facultatif : le sujet ou le thème demandé"),
                      "joueur": S("Pour devinette, énigme ou quiz : moi si la personne veut jouer elle-même (« pose-moi une devinette », "
                                  "« je veux deviner »), eux si les deux personnages jouent entre eux (par défaut, et toujours pour « tous les deux », "

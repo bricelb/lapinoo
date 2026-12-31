@@ -2053,6 +2053,15 @@ SCENE_GENRES = {
     "gentillesse": "ils se disent des choses gentilles et en disent à l'auditeur, avec sincérité et sans flatterie lourde",
     "papotage": "ils prennent des nouvelles l'un de l'autre, de leur journée de personnages, avec humour",
     "libre": "une petite scène au choix, vivante et drôle",
+    "capacites": "l'auditeur demande ce que vous savez faire ensemble : vous lui répondez à deux voix, chacun son tour, une idée "
+                 "par réplique, en vous relançant (« On peut jouer aux devinettes. » « Ou raconter des histoires… » « Et même "
+                 "faire un quiz ! ») : histoires dont il choisit la suite, devinettes, énigmes, quiz, blagues, débats, nouvelles "
+                 "du jour, anecdotes vraies, mots gentils, papotage, et vous passer des messages d'une pièce à l'autre ; 6 à 9 "
+                 "répliques très courtes, la dernière lui demande ce qui lui ferait plaisir ; pas de question à part (question=null)",
+    "spontane": "un court échange spontané entre vous deux, sans que personne ne l'ait demandé : 2 à 4 répliques courtes, comme "
+                "deux amis qui se parlent en passant (une remarque sur le moment de la journée ou la date, une anecdote vraie, "
+                "une gentillesse, une blague de la liste) ; un petit clin d'œil à l'auditeur au plus, aucune question pour lui "
+                "(question=null), et pas de « bonne soirée » final",
 }
 # classic French riddles with their answers: the writer picks from these (its own are often wrong)
 RIDDLES = [
@@ -2164,12 +2173,52 @@ class DuoManager:
             return False
         return h >= a or h < b if a > b else a <= h < b
 
+    def user_seen(self):
+        self.st["user_at"] = time.time()
+
+    def spont_window(self):
+        a, _, b = env("DUO_SPONT_MIN", "20-30").partition("-")
+        try:
+            a = float(a); b = float(b or a)
+        except ValueError:
+            a, b = 20.0, 30.0
+        return _random.uniform(a, b) * 60
+
+    async def spontaneity(self):
+        """now and then, the two characters say a few words to each other on their own: only in the same room, both
+        awake and idle, never at night, and no more once the user has not reacted for an hour (his next press, answer
+        or request starts it again)"""
+        nxt = time.time() + self.spont_window()
+        while True:
+            await asyncio.sleep(30)
+            try:
+                if env("DUO_SPONT", "1") != "1" or time.time() < nxt:
+                    continue
+                pair = list(self.present)
+                ok = (self.on and self.st.get("mode") == "proche" and len(pair) >= 2 and not self.night()
+                      and time.time() - float(self.st.get("user_at") or 0) < float(env("DUO_SPONT_IDLE_S", "3600"))
+                      and not (self.task and not self.task.done()) and not self.awaiting()
+                      and all(self.reachable(k) and not self.present[k].asleep and self.present[k].el is None
+                              and self.present[k].play_end < time.monotonic() for k in pair[:2]))
+                if not ok:
+                    if not self.on or time.time() - float(self.st.get("user_at") or 0) >= float(env("DUO_SPONT_IDLE_S", "3600")):
+                        nxt = time.time() + self.spont_window()
+                    continue
+                me = _random.choice(pair[:2])
+                log.info("duo: a spontaneous exchange, %s starts", me)
+                self.task = asyncio.create_task(self.scene(me, "spontane", ""))
+                nxt = time.time() + self.spont_window()
+            except Exception as e:   # noqa: BLE001
+                log.error("duo: spontaneity: %r", e)
+
     def reachable(self, persona):
         s = self.present.get(persona)
         return s is not None and not s.dev.closed and s.codec is not None
 
     # ---- presence events from the sessions
     def arrived(self, s):
+        if getattr(self, "spont_task", None) is None:
+            self.spont_task = asyncio.create_task(self.spontaneity())
         old = self.present.get(s.persona)
         self.present[s.persona] = s
         log.info("duo: %s on a presence link (%s)%s", s.persona, "asleep" if s.asleep else "awake",
@@ -2207,6 +2256,7 @@ class DuoManager:
 
     async def user_turn(self, s):
         """the user pressed a watch's button: the duo stops talking at once"""
+        self.user_seen()
         if self.task and not self.task.done():
             log.info("duo: %s's user wants to talk, the duo stops", s.persona)
             self.task.cancel()
@@ -2528,12 +2578,13 @@ class DuoManager:
              "et pas à l'autre personnage." if genre in ("devinette", "enigme", "quiz") else ""),
             "Langue : anglais." if en else "Langue : français.",
         ]
-        if genre == "blague" and not sc:
+        if genre in ("blague", "spontane") and not sc:
             used = self.st.get("jokes_used") or []
             pool = [j for j in JOKES if j not in used] or JOKES
             pick = _random.sample(pool, min(3, len(pool)))
             self.st["jokes_used"] = (used + pick)[-12:]
-            lines.append("Prends une ou deux blagues dans cette liste (elles marchent ; garde la chute telle quelle, ce qui est "
+            lines.append(("Si tu racontes une blague, prends-la" if genre == "spontane" else "Prends une ou deux blagues") +
+                         " dans cette liste (elles marchent ; garde la chute telle quelle, ce qui est "
                          "entre parenthèses ne se dit pas) : " + " ; ".join(f"« {j} »" for j in pick))
         if genre == "devinette" and not sc:
             used = self.st.get("riddles_used") or []
@@ -2643,7 +2694,9 @@ class DuoManager:
                     lines.append((k, text, str(r.get("geste") or "").strip().lower()))
             q = sc.get("question") or None
             qk = self.who((q or {}).get("qui"), pair) if q else None
-            if q and qk and str(q.get("texte") or "").strip() and not sc.get("fin"):
+            if genre in ("capacites", "spontane"):
+                q = None
+            elif q and qk and str(q.get("texte") or "").strip() and not sc.get("fin"):
                 hint = "" if getattr(self.present.get(qk), "converse", False) else \
                     " Press a button to answer!" if mem_lang() == "en" else " Appuie sur un bouton pour répondre !"
                 lines.append((qk, " ".join(str(q["texte"]).split())[:500] + hint, ""))
@@ -2695,6 +2748,8 @@ class DuoManager:
                 self.st.pop("scene", None)
                 await self.decor(pair, genre, False)
                 log.info("duo: scene over (%d lines)", len(said))
+                if genre == "capacites":   # the last one asked what he would like: his microphone opens for it
+                    await self.open_mic(lines[-1][0])
             self.save()
         except asyncio.CancelledError:
             log.info("duo: scene stopped")
@@ -2727,7 +2782,8 @@ class DuoManager:
             lines.append(f"Vous pouvez jouer des scènes à deux, {ny} et toi : si on vous demande une histoire, des blagues, une devinette, "
                          "une énigme, un quiz, un débat, le bulletin du jour, des nouvelles, une anecdote, des mots gentils ou de papoter "
                          "« tous les deux » (ou « racontez-moi… », « faites-moi… »), appelle duo avec action=scene, le genre et le sujet "
-                         "s'il y en a un.")
+                         "s'il y en a un. Si on vous demande ce que vous savez faire ensemble, appelle duo avec action=scene et "
+                         "genre=capacites : vous répondrez à deux voix.")
         if self.awaiting():
             q = self.st["scene"]["question"]
             lines.append(f"Une scène à deux est en pause : {self.name(q['qui'])} vient de demander à {mem_user()} : « {q['texte']} ». "
@@ -2742,6 +2798,7 @@ class DuoManager:
         await el.send_json({"type": "contextual_update", "text": "\n".join(lines)})
 
     async def tool(self, name, p, sess):
+        self.user_seen()
         me = getattr(sess, "persona", None) or DEFAULT_PERSONA
         you = self.other(me, p.get("pour") or p.get("avec") or "")
         if you is None:
@@ -2787,6 +2844,11 @@ class DuoManager:
             if action.startswith(("scen", "jou", "theat")):
                 genre = _norm(str(p.get("genre") or "libre")).replace("é", "e")
                 genre = genre if genre in SCENE_GENRES else "libre"
+                heard = _norm(getattr(sess, "last_user_text", "") or "")
+                if any(w in heard for w in ("savez-vous faire", "savez vous faire", "vous savez faire", "pouvez-vous faire",
+                                            "pouvez vous faire", "vous pouvez faire", "qu'est-ce que vous faites ensemble",
+                                            "what can you do")):
+                    genre = "capacites"
                 if not self.on:
                     return (f"Le mode duo n'est pas actif. Dis à {user} de vous demander d'abord de parler ensemble "
                             "(« parlez ensemble »), quand vous êtes tous les deux réveillés."), True
@@ -2863,6 +2925,9 @@ async def duo_test(request):
         return web.Response(status=404, text="watch not on a presence link")
     what = request.query.get("do", "open")
     log.info("duo test: %s on %s", what, o.persona)
+    if what == "spont":   # a spontaneous exchange now, whatever the clock
+        DUO.task = asyncio.create_task(DUO.scene(o.persona, "spontane", ""))
+        return web.Response(text="ok")
     if what == "close":
         await o.close_conversation("test")
         await o.to_watch({"type": "end"})
