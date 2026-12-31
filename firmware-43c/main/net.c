@@ -296,15 +296,12 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
         char hello[160];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"avatar-fw 0.5\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"rssi\":%d,\"presence\":1,\"asleep\":%d}",
-                         ap.rssi, s_asleep ? 1 : 0);
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"avatar-fw 0.5\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"rssi\":%d,\"presence\":1,\"asleep\":%d,\"open\":%d}",
+                         ap.rssi, s_asleep ? 1 : 0, s_session ? 1 : 0);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;
         s_ws_up = true;
-        if (s_session) {   // the button was pressed before the link was up (or it came back): open the conversation now
-            s_open_pending = false;
-            esp_websocket_client_send_text(s_ws, "{\"type\":\"open\"}", 15, pdMS_TO_TICKS(1000));
-        }
+        s_open_pending = false;   // "open":1 in the hello: a conversation is open here, the relay opens one if needed
         break;
     }
     case WEBSOCKET_EVENT_DISCONNECTED:

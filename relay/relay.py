@@ -420,11 +420,13 @@ class Session:
                         self.codec = "adpcm" if m.get("codec") == "adpcm" else "pcm"
                         await self.open_conversation()
                     self.boot, self.resume_check = boot, False
-                    if m.get("presence") and not self.presence:
+                    if m.get("presence"):   # (again after a resume: the link is a new one)
                         self.presence = True
                         self.asleep = bool(m.get("asleep"))
                         self.asleep_at = time.monotonic() if self.asleep else 0.0
                         DUO.arrived(self)
+                        if m.get("open") and self.el is None:   # pressed before the link was up, or a conversation lost
+                            await self.on_presence("open", m)
                     await self.push_pending()
                 elif t == "tool_result" and self.el is not None:
                     await self.el.send_json({"type": "client_tool_result", "tool_call_id": m.get("id"),
@@ -2026,7 +2028,7 @@ class DuoManager:
         self.task = None           # the running handshake (later: scene)
         self.speak = asyncio.Lock()   # one line at a time, whatever the watch
         self.voices, self.tts_cache = {}, collections.OrderedDict()
-        self.line_margin = float(env("DUO_LINE_MARGIN_S", "30"))
+        self.line_margin = float(env("DUO_LINE_MARGIN_S", "45"))   # the 1.85B's link can stall for 15 to 38 s
         self.grace_s = float(env("DUO_WIFI_GRACE_S", "180"))   # the watches keep Wi-Fi this long after falling asleep
 
     # ---- state
