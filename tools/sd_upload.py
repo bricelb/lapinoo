@@ -2,7 +2,7 @@
 """Copy a file onto the watch's microSD card over the USB cable (no need to take the card out).
 
 Usage: sd_upload.py PORT file [name]     e.g. sd_upload.py /dev/cu.usbmodem2101 jeu.tdv
-       sd_upload.py PORT --dir snd file...  (several files into /sdcard/lapinoo/snd/, 8.3 names)
+       sd_upload.py PORT --dir snd file...  (several files into /sdcard/lapinoo/snd/, photos/ or contes/, 8.3 names)
 The firmware's USB console receives it as /sdcard/lapinoo/<name> (default: the file's name); restart the watch
 to use a new pack. Needs pyserial.
 """

@@ -101,20 +101,21 @@ void sd_start(void)
     sync_pack();
 }
 
+#define BENCH_CHUNK (16 * 1024)   // internal DMA RAM: 64 KB is more than the 06 has in one block
 void sd_bench(const void *flash_map, size_t flash_len)
 {
     if (!s_card) return;
     struct stat st;
     const char *path = PACK;   // the pack copy, else a scene pack: whichever the card holds
     if (stat(path, &st) != 0) { path = MOUNT "/lapinoo/jeu.tdv"; if (stat(path, &st) != 0) return; }
-    uint8_t *buf = heap_caps_malloc(CHUNK, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-    uint8_t *pb = heap_caps_malloc(CHUNK, MALLOC_CAP_SPIRAM);
+    uint8_t *buf = heap_caps_malloc(BENCH_CHUNK, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    uint8_t *pb = heap_caps_malloc(BENCH_CHUNK, MALLOC_CAP_SPIRAM);
     FILE *f = fopen(path, "rb");
-    if (!buf || !pb || !f) { if (f) fclose(f); free(buf); free(pb); return; }
+    if (!buf || !pb || !f) { ESP_LOGW(TAG, "bench: no memory"); if (f) fclose(f); free(buf); free(pb); return; }
     // 1) sequential read, 64 KB chunks
     int64_t t0 = esp_timer_get_time();
     size_t tot = 0, n;
-    while ((n = fread(buf, 1, CHUNK, f)) > 0) tot += n;
+    while ((n = fread(buf, 1, BENCH_CHUNK, f)) > 0) tot += n;
     int64_t seq = esp_timer_get_time() - t0;
     // 2) frame-sized random reads (8 KB at scattered offsets), the access pattern of playing loops straight from the card
     int64_t mx = 0, sum = 0;
@@ -131,7 +132,7 @@ void sd_bench(const void *flash_map, size_t flash_len)
     // 3) same volume from the memory-mapped flash partition (what the player does today)
     size_t fl = tot < flash_len ? tot : flash_len;
     t0 = esp_timer_get_time();
-    for (size_t o = 0; o < fl; o += CHUNK) memcpy(pb, (const uint8_t *)flash_map + o, fl - o < CHUNK ? fl - o : CHUNK);
+    for (size_t o = 0; o < fl; o += BENCH_CHUNK) memcpy(pb, (const uint8_t *)flash_map + o, fl - o < BENCH_CHUNK ? fl - o : BENCH_CHUNK);
     int64_t fla = esp_timer_get_time() - t0;
     ESP_LOGI(TAG, "bench: SD sequential %.2f MB/s (%u KB in %lld ms) | SD 8 KB random read avg %.2f ms max %.2f ms | flash mmap %.2f MB/s",
              tot / 1048576.0 / (seq / 1e6), (unsigned)(tot / 1024), seq / 1000, sum / 1000.0 / R, mx / 1000.0,

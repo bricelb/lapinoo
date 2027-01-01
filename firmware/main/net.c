@@ -65,7 +65,7 @@ static volatile uint32_t s_rx_audio;
 static volatile int64_t s_last_activity;   // last real speech (either side)
 static volatile bool s_session;            // a conversation is open (button pressed)
 static volatile bool s_end_req, s_open_req;
-volatile bool g_sleep, g_wake_req;
+volatile bool g_sleep, g_wake_req, g_conte_req;
 static volatile bool s_wifi_off;   // stopped on purpose while asleep
 
 // Presence link (duo mode on the relay): while the watch is awake the link to the relay stays up between
@@ -1159,6 +1159,7 @@ static void wifireset_task(void *arg)
 //   portal     open the setup network LAPINOO-XXXX now, staying on the home network (its page then also
 //              answers on the watch's home address)
 //   wifireset  forget the networks added from the setup page
+//   conte      tell a little story now (contes/ on the card)
 //   u <size> <name>   receive <size> raw bytes and write them to the card as /sdcard/lapinoo/<name>
 //                     (tools/sd_upload.py: new animation packs without taking the card out)
 // Logs go out through the USB driver without waiting: when the Mac opened the port once and then closed
@@ -1185,13 +1186,15 @@ static void console_task(void *arg)
         line[n] = 0;
         long usz; char uname[32];
         if (n > 4 && line[0] == 'u' && sscanf(line + 2, "%ld %31s", &usz, uname) == 2 && usz > 0 &&
-            !strchr(!strncmp(uname, "snd/", 4) ? uname + 4 : !strncmp(uname, "photos/", 7) ? uname + 7 : uname, '/') &&
-            !strstr(uname, "..")) {   // sounds go in snd/, the painting's photos in photos/
+            !strchr(!strncmp(uname, "snd/", 4) ? uname + 4 : !strncmp(uname, "photos/", 7) ? uname + 7 :
+                    !strncmp(uname, "contes/", 7) ? uname + 7 : uname, '/') &&
+            !strstr(uname, "..")) {   // sounds go in snd/, the painting's photos in photos/, the stories in contes/
             char path[64];
             snprintf(path, sizeof(path), "/sdcard/lapinoo/upload.tmp");   // 8.3 name: long names may be off
             mkdir("/sdcard/lapinoo", 0777);
             mkdir("/sdcard/lapinoo/snd", 0777);
             mkdir("/sdcard/lapinoo/photos", 0777);
+            mkdir("/sdcard/lapinoo/contes", 0777);
             FILE *f = fopen(path, "wb");
             uint8_t *buf = heap_caps_malloc(32768, MALLOC_CAP_SPIRAM);
             long got = 0; int fill = 0;
@@ -1232,6 +1235,9 @@ static void console_task(void *arg)
         } else if (n == 4 && !strncmp(line, "batt", 4)) {   // the battery gauge's raw registers
             extern void batt_dump(void);
             batt_dump();
+        } else if (n == 5 && !strncmp(line, "conte", 5)) {
+            ESP_LOGI(TAG, "usb: story");
+            g_conte_req = true;
         } else if (n == 9 && !strncmp(line, "wifireset", 9)) {   // forget the networks added from the setup page
             xTaskCreatePinnedToCore(wifireset_task, "wifireset", 3072, NULL, 3, NULL, 0);   // flash write: not from a PSRAM stack
         } else if (n == 1 && line[0] == 'b') {

@@ -118,7 +118,7 @@ void ui_init(void)
     uint8_t no_sleep[2] = {0xFE, 0x01};
     if (s_tp_addr == 0x15 && i2c_master_transmit(s_tp, no_sleep, 2, 50) != ESP_OK) ESP_LOGW(TAG, "could not disable touch auto-sleep");
     ESP_LOGI(TAG, "touch chip at 0x%02x", s_tp_addr);
-    xTaskCreatePinnedToCore(touch_task, "touch", 3072, NULL, 4, NULL, 0);
+    xTaskCreatePinnedToCoreWithCaps(touch_task, "touch", 3072, NULL, 4, NULL, 0, MALLOC_CAP_SPIRAM);
     ESP_LOGI(TAG, "touch ready, volume %s", LABELS[s_level]);
 }
 

@@ -5,6 +5,7 @@ enum { LINK_OFFLINE = 0, LINK_IDLE, LINK_LISTENING, LINK_THINKING, LINK_SPEAKING
 extern volatile int g_link_state;
 void net_start(void);
 extern volatile bool g_sleep;        // asleep: no conversation until woken
+extern volatile bool g_conte_req;    // test: a story asked over the USB console
 extern volatile bool g_wake_req;     // top button pressed while asleep
 void net_sleep(void);           // close the conversation and turn Wi-Fi off
 void net_power_off(void);      // close everything now (deep sleep follows)
