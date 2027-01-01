@@ -588,13 +588,25 @@ static bool quiet_hours(void)   // 22:00 to 8:00, Brussels time: surprises stay 
     return lt.tm_year > 124 && (lt.tm_hour >= 22 || lt.tm_hour < 8);
 }
 
-// New Year's Eve and Day: party surprises (loops "nouvelan", "trinque") only then
+// New Year party surprises (loops "nouvelan", "trinque"). They show "2027", so only around that New Year:
+// often (one surprise in two) from Dec 31 2026 18:00 to Jan 1 2027 noon, then at most once a day until Jan 15,
+// then never (nor when the time is unknown).
+#define PARTY_YEAR 2027
 static bool new_year(void)
 {
+    static int rare_day = -1;   // the day a rare party surprise was played
     time_t t = time(NULL);
     struct tm lt;
     localtime_r(&t, &lt);
-    return lt.tm_year > 124 && ((lt.tm_mon == 11 && lt.tm_mday == 31) || (lt.tm_mon == 0 && lt.tm_mday == 1));
+    int y = lt.tm_year + 1900;
+    bool eve = y == PARTY_YEAR - 1 && lt.tm_mon == 11 && lt.tm_mday == 31 && lt.tm_hour >= 18;
+    bool day = y == PARTY_YEAR && lt.tm_mon == 0 && lt.tm_mday == 1 && lt.tm_hour < 12;
+    if (eve || day) return esp_random() % 2;
+    if (y == PARTY_YEAR && lt.tm_mon == 0 && lt.tm_mday <= 15 && rare_day != lt.tm_yday && esp_random() % 8 == 0) {
+        rare_day = lt.tm_yday;
+        return true;
+    }
+    return false;
 }
 static bool seasonal(const char *name) { return !strncmp(name, "nouvelan", 16) || !strncmp(name, "trinque", 16); }
 // loops only played on request: the timer bell, the weather ones (agent's meteo tool) and the touch reactions
@@ -776,7 +788,7 @@ static bool play_extra(bool entrance)
     if (!s_extra_pack.f) return false;
     const tdv_loop_t *pick[48];
     int n = 0;
-    bool party = !entrance && new_year() && esp_random() % 2;   // New Year: one surprise in two is a party one
+    bool party = !entrance && new_year();   // around New Year, some surprises are party ones (see new_year)
     for (int i = 0; i < s_extra_pack.hdr->nloops && n < 48; i++) {
         const tdv_loop_t *L = &s_extra_pack.loops[i];
         if (strncmp(L->name, "neutre", 16) && ((L->flags & 1) != 0) == entrance && seasonal(L->name) == party &&
@@ -1328,7 +1340,7 @@ void app_main(void)
             time_t t = time(NULL);
             struct tm lt;
             localtime_r(&t, &lt);
-            if (lt.tm_year > 124 && lt.tm_mon == 0 && lt.tm_mday == 1 && lt.tm_hour == 0 && lt.tm_min == 0 && !done && !g_sleep &&
+            if (lt.tm_year + 1900 == PARTY_YEAR && lt.tm_mon == 0 && lt.tm_mday == 1 && lt.tm_hour == 0 && lt.tm_min == 0 && !done && !g_sleep &&
                 !net_session_active()) {
                 done = true;
                 if (play_show("nouvelan")) continue;
