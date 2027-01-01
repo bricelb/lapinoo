@@ -940,7 +940,7 @@ static void bar_refresh(bool force)
     if (!force && drawn && !memcmp(&b, &last, sizeof(b)) && last_vol == ui_level()) return;
     last = b; last_vol = ui_level(); drawn = true;
     ui_bar_draw(s_fb, FB_W, &b);
-    lcd_push(0, BAR_Y, LCD_W, SCREEN_H);
+    lcd_push(0, LCD_H, LCD_W, SCREEN_H);   // from the animation's last row (see ui_bar_draw)
 }
 #else
 static void bar_refresh(bool force) { (void)force; }

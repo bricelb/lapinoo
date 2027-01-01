@@ -589,8 +589,10 @@ int ui_settings(uint16_t *fb, int stride, const ui_hooks_t *h) { return ui_setti
 
 #if defined(BOARD_06)
 // ---------------------------------------------------------------- the 06's button bar (under the animation)
-static const int BAR_X[4] = {51, 154, 256, 359};
-#define BAR_R 30
+// pulled in and up: the screen's corners are rounded and cut the outer discs
+static const int BAR_X[4] = {88, 166, 244, 322};
+#define BAR_R 28
+#define BAR_CY 452
 static int s_vol_before_mute = 3;
 
 void ui_toggle_mute(void)
@@ -603,8 +605,9 @@ void ui_bar_draw(uint16_t *fb, int stride, const ui_bar_t *b)
 {
     const uint16_t *c = cols();
     const uint16_t accent = c[0], grey = c[1], blue = c[2], red = c[3], night = RGB(60, 70, 140);
-    for (int y = BAR_Y; y < SCREEN_H; y++) for (int x = 0; x < AW; x++) fb[y * stride + x] = 0;   // black: AMOLED off
-    int cy = BAR_Y + (SCREEN_H - BAR_Y) / 2;
+    // black from the animation's last row: rows 410-415 are never sent by the animation, left alone they show noise
+    for (int y = AW; y < SCREEN_H; y++) for (int x = 0; x < AW; x++) fb[y * stride + x] = 0;   // black: AMOLED off
+    int cy = BAR_CY;
     struct { uint16_t col; int ic; } k[4] = {
         {s_level == 0 ? red : grey, s_level == 0 ? IC_MUTE : IC_VOLUME},
         {b->asleep ? night : grey, IC_MOON},
@@ -620,7 +623,8 @@ void ui_bar_draw(uint16_t *fb, int stride, const ui_bar_t *b)
 int ui_bar_hit(int x, int y)
 {
     if (y < TOUCH_BAR_Y) return -1;
-    for (int i = 0; i < 4; i++) if (x >= BAR_X[i] - 51 && x < BAR_X[i] + 52) return i;
-    return -1;
+    int best = -1, bd = 1 << 30;   // the nearest disc: the outer ones also take the screen's edges
+    for (int i = 0; i < 4; i++) { int d = abs(x - BAR_X[i]); if (d < bd) { bd = d; best = i; } }
+    return best;
 }
 #endif
