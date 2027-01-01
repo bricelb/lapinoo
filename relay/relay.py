@@ -10,7 +10,9 @@ Watch <-> relay protocol (WebSocket /ws):
                    (see AdpcmEncoder) both ways and sends one whole recorded sentence per message; otherwise
                    PCM16 little-endian, 20 ms (640 B) frames streamed both ways
   text frames    : JSON
-    relay -> watch {"type":"state","value":"listening"|"thinking"|"speaking"|"idle"|"sleeping"}
+    relay -> watch {"type":"clock","epoch":...,"zone":"Europe/Brussels","tz":"CET-1CEST,M3.5.0,M10.5.0/3"}
+                                                          # to a watch whose hello has "clock":1 (user's time zone)
+                   {"type":"state","value":"listening"|"thinking"|"speaking"|"idle"|"sleeping"}
                    {"type":"interrupt"}                 # flush playback buffer now
                    {"type":"audio_end"}                 # the answer's audio is complete: play it
                    {"type":"user_text","text":...} / {"type":"agent_text","text":...}
@@ -421,6 +423,13 @@ class Session:
                         self.codec = "adpcm" if m.get("codec") == "adpcm" else "pcm"
                         await self.open_conversation()
                     self.boot, self.resume_check = boot, False
+                    if m.get("clock"):   # a watch with a watch mode: its time and the user's time zone
+                        async def _clock():
+                            try:
+                                await self.to_watch(await clock_msg())
+                            except Exception as e:   # noqa: BLE001
+                                log.warning("clock not sent: %r", e)
+                        asyncio.create_task(_clock())
                     if m.get("presence"):   # (again after a resume: the link is a new one)
                         self.presence = True
                         self.converse = bool(m.get("converse"))   # the relay can open its microphone for an answer
@@ -1603,6 +1612,8 @@ async def run_server_tool(name, params, sess=None):
             return str(e) or type(e).__name__, True
     if name == "zoetrope":
         return await zoetrope_tool(p)
+    if name == "fuseau":
+        return await zone_tool(p, sess)
     if name in DUO_TOOLS:
         return await DUO.tool(name, p, sess)
     if name == "web_search":
@@ -1614,7 +1625,7 @@ async def run_server_tool(name, params, sess=None):
 
 
 DUO_TOOLS = {"duo", "message_pour"}
-SERVER_TOOLS = DUO_TOOLS | {"zoetrope", "web_search", "get_news", "mes_capacites", "memoriser", "oublier", "souvenirs", "changer_utilisateur", "langue"} | MAIL_TOOLS | DAV_TOOLS
+SERVER_TOOLS = DUO_TOOLS | {"zoetrope", "fuseau", "web_search", "get_news", "mes_capacites", "memoriser", "oublier", "souvenirs", "changer_utilisateur", "langue"} | MAIL_TOOLS | DAV_TOOLS
 
 
 async def health(_request):
@@ -1938,6 +1949,92 @@ def memory_tool(name, p):
 
 
 MEMORY_TOOLS = {"memoriser", "oublier", "souvenirs", "changer_utilisateur", "langue"}
+
+
+# ---------------------------------------------------------------- clock for the watches (watch mode)
+# The watch keeps its own clock (SNTP), but its time zone comes from here: the current user's city. The profile
+# key "fuseau" (an IANA zone, e.g. "America/Montreal") wins; else the city in the profile key "ville" is looked up
+# once with the Open-Meteo geocoder (no key); else TIMEZONE from the environment. The watch gets the zone as a
+# POSIX rule (the last line of the zone's TZif file), which its C library understands, plus the time itself.
+_ZONE_OF_CITY = {}
+
+
+def _tzif(zone):
+    import zoneinfo
+    if not re.fullmatch(r"[A-Za-z0-9_+\-]+(/[A-Za-z0-9_+\-]+)*", zone or ""):
+        return None
+    for d in zoneinfo.TZPATH:
+        try:
+            with open(os.path.join(d, zone), "rb") as f:
+                return f.read()
+        except OSError:
+            pass
+    try:
+        from importlib import resources
+        return resources.files("tzdata.zoneinfo").joinpath(*zone.split("/")).read_bytes()
+    except Exception:   # noqa: BLE001 - no such zone, or no tzdata package
+        return None
+
+
+def posix_tz(zone):
+    """'Europe/Brussels' -> 'CET-1CEST,M3.5.0,M10.5.0/3' (None if the zone is unknown)"""
+    d = _tzif(zone)
+    if not d or not d.startswith(b"TZif"):
+        return None
+    lines = d.rstrip(b"\n").rsplit(b"\n", 1)
+    rule = lines[-1].decode("ascii", "ignore").strip() if len(lines) == 2 else ""
+    return rule or None
+
+
+async def zone_of_city(city):
+    city = (city or "").strip()
+    if not city:
+        return None
+    key = city.lower()
+    if key not in _ZONE_OF_CITY:
+        try:
+            async with _session().get("https://geocoding-api.open-meteo.com/v1/search",
+                                      params={"name": city, "count": 1, "language": "fr", "format": "json"}) as r:
+                res = (await r.json(content_type=None)).get("results") or []
+            _ZONE_OF_CITY[key] = res[0].get("timezone") if res else None
+            log.info("time zone of %s: %s", city, _ZONE_OF_CITY[key])
+        except Exception as e:   # noqa: BLE001 - offline: try again next time
+            log.warning("time zone of %s not found: %r", city, e)
+            return None
+    return _ZONE_OF_CITY[key]
+
+
+async def user_zone():
+    prof = _profile()[1]
+    for z in (str(prof.get("fuseau") or ""), await zone_of_city(str(prof.get("ville") or "")), env("TIMEZONE", "Europe/Brussels")):
+        if z and posix_tz(z):
+            return z
+    return None
+
+
+async def clock_msg():
+    z = await user_zone()
+    return {"type": "clock", "epoch": int(time.time()), "zone": z or "", "tz": posix_tz(z) if z else ""}
+
+
+async def zone_tool(p, sess=None):
+    """the agent's fuseau tool: remember the user's city (and its zone), then set the watch's clock"""
+    city, zone = str(p.get("ville") or "").strip()[:60], str(p.get("fuseau") or "").strip()
+    if not zone and city:
+        zone = await zone_of_city(city) or ""
+    if not zone or not posix_tz(zone):
+        return f"fuseau introuvable pour « {city or zone} » : demande la ville et le pays", True
+    who, prof = _profile()
+    if city:
+        prof["ville"] = city
+    prof["fuseau"] = zone
+    _mem_save()
+    log.info("memory: %s.fuseau = %s (%s)", who, zone, city)
+    if sess is not None and not sess.dev.closed:
+        await sess.to_watch(await clock_msg())
+    import datetime
+    now = datetime.datetime.now(_ZI(zone)).strftime("%H:%M")
+    return f"fuseau de {who} : {zone}{f' ({city})' if city else ''}, il y est {now} ; la montre est à l'heure", False
 
 
 async def start_context(tier, gap):

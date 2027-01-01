@@ -37,9 +37,9 @@ int batt_mv(void), batt_pct(void), batt_ma(void);   // main.c (BQ27220 gauge)
 #include "net.h"
 #include "board.h"
 #if defined(BOARD_06)
-#define FW_HELLO "3.5-06"
+#define FW_HELLO "3.6-06"
 #else
-#define FW_HELLO "3.5"
+#define FW_HELLO "3.6"
 #endif
 #include "tools.h"
 
@@ -333,10 +333,14 @@ static void on_json(const char *txt, int len)
         char *js = cJSON_PrintUnformatted(o);
         esp_websocket_client_send_text(s_ws, js, strlen(js), pdMS_TO_TICKS(1000));
         free(js); cJSON_Delete(o);
+    } else if (!strcmp(type, "clock")) {   // the time and the user's time zone (watch mode)
+        cJSON *e = cJSON_GetObjectItem(m, "epoch");
+        tools_set_clock(cJSON_IsNumber(e) ? (int64_t)e->valuedouble : 0, cJSON_GetStringValue(cJSON_GetObjectItem(m, "tz")),
+                        cJSON_GetStringValue(cJSON_GetObjectItem(m, "zone")));
     } else if (!strcmp(type, "converse")) {   // duo: a character asked the user something, his answer is awaited
         if (!g_sleep && !s_session) { ESP_LOGI(TAG, "conversation opened by the relay"); s_open_req = true; }
     } else if (!strcmp(type, "wake")) {   // the relay wakes Lapinou (a message from the other character)
-        if (g_sleep) { ESP_LOGI(TAG, "woken by the relay"); g_wake_req = true; }
+        if (g_sleep || g_watch) { ESP_LOGI(TAG, "woken by the relay"); g_wake_req = true; }
         else if (s_ws_up) esp_websocket_client_send_text(s_ws, "{\"type\":\"awake\"}", 16, pdMS_TO_TICKS(500));
     } else if (!strcmp(type, "listen")) {   // proximity test: measure what the microphone hears until listen_stop
         int ms = cJSON_GetNumberValue(cJSON_GetObjectItem(m, "ms"));
@@ -373,8 +377,8 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         ESP_LOGI(TAG, "relay connected (TCP_NODELAY on %d socket%s)", nd, nd == 1 ? "" : "s");
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
-        char hello[200];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo " FW_HELLO "\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"boot\":%u,\"rssi\":%d,\"presence\":1,\"converse\":1,\"asleep\":%d,\"open\":%d}",
+        char hello[220];
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo " FW_HELLO "\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"boot\":%u,\"rssi\":%d,\"presence\":1,\"converse\":1,\"clock\":1,\"asleep\":%d,\"open\":%d}",
                          (unsigned)boot_id(), ap.rssi, s_asleep ? 1 : 0, s_session ? 1 : 0);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;
@@ -1040,6 +1044,7 @@ static void session_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(300));
         } else if (prev == 1 && lvl == 0) {   // pressed
             if (g_sleep) g_wake_req = true;
+            else if (g_watch) { g_wake_req = true; session_open(); }   // watch face: back to Lapinou, and talk to him
             else if (s_session && (audio_play_buffered_ms() > 0 || audio_speech_held())) {   // Lapinou talks: stop him
                 audio_play_flush();
                 const char *js = "{\"type\":\"stop_speaking\"}";
@@ -1160,6 +1165,7 @@ static void wifireset_task(void *arg)
 //              answers on the watch's home address)
 //   wifireset  forget the networks added from the setup page
 //   conte      tell a little story now (contes/ on the card)
+//   montre [aiguilles|chiffres]   watch face on (or off when it is on)
 //   u <size> <name>   receive <size> raw bytes and write them to the card as /sdcard/lapinoo/<name>
 //                     (tools/sd_upload.py: new animation packs without taking the card out)
 // Logs go out through the USB driver without waiting: when the Mac opened the port once and then closed
@@ -1239,6 +1245,11 @@ static void console_task(void *arg)
         } else if (n == 4 && !strncmp(line, "batt", 4)) {   // the battery gauge's raw registers
             extern void batt_dump(void);
             batt_dump();
+        } else if (n >= 6 && !strncmp(line, "montre", 6)) {   // test: the watch face ("montre aiguilles", "montre chiffres")
+            if (strstr(line, "aig")) g_watch_style = 1;
+            else if (strstr(line, "chif")) g_watch_style = 0;
+            if (g_watch) g_wake_req = true; else g_watch_req = true;
+            ESP_LOGI(TAG, "usb: watch mode %s", g_watch ? "off" : "on");
         } else if (n == 5 && !strncmp(line, "conte", 5)) {
             ESP_LOGI(TAG, "usb: story");
             g_conte_req = true;
@@ -1247,6 +1258,7 @@ static void console_task(void *arg)
         } else if (n == 1 && line[0] == 'b') {
             ESP_LOGI(TAG, "usb: button");
             if (g_sleep) g_wake_req = true;
+            else if (g_watch) { g_wake_req = true; session_open(); }
             else if (s_session) session_close("usb"); else session_open();
         } else if (n > 2 && line[0] == 't' && line[1] == ' ') {
             ESP_LOGI(TAG, "usb: text \"%s\"", line + 2);

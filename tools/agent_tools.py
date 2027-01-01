@@ -18,7 +18,7 @@ else:   # run inside the relay container: docker exec -i claude-avatar-relay pyt
 KEY, AID = env["ELEVENLABS_API_KEY"], env["ELEVENLABS_AGENT_ID"]
 OWNER = env.get("OWNER_NAME") or "ton humain"          # the watch's owner, as Lapinou calls them
 CITY = env.get("HOME_CITY") or ""                      # default place for the weather
-TZ_CITY = env.get("TIMEZONE_CITY") or "Bruxelles"     # the city whose time get_time gives (the watch is set to CET)
+TZ_CITY = env.get("TIMEZONE_CITY") or "Bruxelles"     # the city whose time get_time gives by default (the fuseau tool changes it)
 ZOE = [kv.split("=", 1)[0] for kv in env.get("ZOETROPES", "").replace(" ", "").split(",") if "=" in kv]
 ZOE_ROOMS = [kv.split("=", 1)[0] for kv in env.get("ZOETROPE_ROOMS", "").replace(" ", "").split(";") if "=" in kv]
 API = "https://api.elevenlabs.io"
@@ -76,13 +76,19 @@ TOOLS = [
                 {"actif": {"type": "boolean", "description": "true pour l'histoire, false pour revenir au bureau"}}, ["actif"]),
     client_tool("rate", "Lapinou fait une petite moue compatissante puis encourage : appelle-le quand OWNER_NAME se trompe à un jeu, juste avant de donner la bonne réponse."),
     client_tool("bravo", "Lapinou secoue son hochet de joie : appelle-le quand OWNER_NAME donne une bonne réponse à un jeu, juste avant de le féliciter."),
-    client_tool("get_time", "Donne la date et l'heure actuelles à {tz}. À utiliser avant tout calcul d'heure."),
+    client_tool("get_time", "Donne la date et l'heure actuelles là où vit la personne (par défaut {tz}). À utiliser avant tout calcul d'heure."),
     client_tool("set_timer", "Lance un minuteur.",
                 {"duration_seconds": {"type": "integer", "description": "Durée en secondes"},
                  "label": S("Courte étiquette facultative, ex. « pâtes »")}, ["duration_seconds"]),
     client_tool("set_alarm", "Programme un réveil à une heure donnée (prochaine occurrence de cette heure).",
                 {"time": S("Heure locale au format HH:MM, 24 h"), "label": S("Courte étiquette facultative")}, ["time"]),
     client_tool("list_timers", "Liste les minuteurs et réveils en cours."),
+    client_tool("mode_montre", "Passe la montre en mode montre : Lapinou immobile avec l'heure et la date, pour économiser la batterie "
+                "(une petite animation chaque quart d'heure, une histoire chaque heure, rien la nuit). Appelle-le quand on te dit "
+                "« affiche l'heure », « mode montre », « montre-moi l'heure », « redeviens une montre »... (pour « quelle heure est-il ? », "
+                "dis simplement l'heure avec get_time). Après l'appel, dis une phrase très courte : la conversation se ferme et la "
+                "montre affiche l'heure. style : chiffres (grands chiffres) ou aiguilles (horloge à aiguilles), seulement si on le précise.",
+                {"style": S("Facultatif : chiffres ou aiguilles", enum=["chiffres", "aiguilles"])}),
     client_tool("cancel_timers", "Annule tous les minuteurs et réveils."),
     # run by the relay (Tavily, then Brave, then Exa), not by the watch
     client_tool("web_search", "Cherche sur le web une information récente ou que tu ne connais pas (météo, résultats, prix, "
@@ -127,6 +133,10 @@ TOOLS = [
     client_tool("changer_utilisateur", "À appeler quand la personne qui te parle n'est pas celle que tu croyais : "
                 "elle te dit son prénom et tu retiens que c'est elle qui parle désormais.",
                 {"prenom": S("Prénom de la personne qui parle")}, ["prenom"]),
+    client_tool("fuseau", "Règle l'heure de la montre sur le fuseau horaire de la ville où vit la personne qui parle, et retient "
+                "cette ville. Appelle-le quand elle te dit où elle habite, qu'elle déménage ou voyage, ou que la montre n'est pas à la "
+                "bonne heure.", {"ville": S("Ville, avec le pays si elle est ambiguë, ex. « Montréal, Canada »"),
+                                 "fuseau": S("Facultatif : fuseau IANA si tu le connais, ex. « America/Toronto »")}, ["ville"], timeout=15),
     client_tool("langue", "Retient la langue dans laquelle la personne te parle (fr ou en). Appelle-le dès qu'elle passe de "
                 "façon nette à l'anglais, ou revient au français, ou te demande de changer de langue.",
                 {"code": S("fr ou en", enum=["fr", "en"])}, ["code"]),
