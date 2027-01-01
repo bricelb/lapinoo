@@ -4,13 +4,17 @@
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
-#include "board.h"
 #include "clockface.h"
 
+// fonts drawn for the board's animation size (tools/make_font.py, Fredoka SemiBold): 06 410 px, 43C 466 px, 85B 360 px
 #if defined(BOARD_06)
 #include "font_clock_06.h"
 #include "font_date_06.h"
 #include "font_num_06.h"
+#elif defined(BOARD_43C)
+#include "font_clock_43c.h"
+#include "font_date_43c.h"
+#include "font_num_43c.h"
 #else
 #include "font_clock_85b.h"
 #include "font_date_85b.h"
@@ -35,6 +39,8 @@ static inline void blend(uint16_t *p, int r, int g, int b, float a)
 }
 
 static int s_size, s_stride;   // the face being drawn
+static int s_theme;
+void clock_set_theme(int theme) { s_theme = theme; }
 static uint16_t *s_fb;
 static inline void put(int x, int y, int r, int g, int b, float a)
 {
@@ -179,6 +185,37 @@ static float hand_union(float u, float v, float k, bool hour)
     return a < b ? a : b;
 }
 
+static void disc(float cx, float cy, float rad, int r, int g, int b, float alpha)
+{
+    for (int y = (int)(cy - rad - 1); y <= (int)(cy + rad + 1); y++)
+        for (int x = (int)(cx - rad - 1); x <= (int)(cx + rad + 1); x++) {
+            float dx = x + 0.5f - cx, dy = y + 0.5f - cy, d = sqrtf(dx * dx + dy * dy) - rad;
+            if (d < 0.5f) put(x, y, r, g, b, (0.5f - d > 1 ? 1 : 0.5f - d) * alpha);
+        }
+}
+
+// Yeeti: an antenna, a thin lilac stalk with a fluffy ball at its end
+static void antenna(float cx, float cy, float ang, float k, bool hour)
+{
+    float L = (hour ? 100 : 150) * k, br = (hour ? 15 : 13) * k;
+    float ex = cx + L * sinf(ang), ey = cy - L * cosf(ang);
+    for (int pass = 0; pass < 2; pass++) {
+        float o = pass == 0 ? 3 * k : 0;
+        int x0 = (int)fminf(cx, ex) - br - 6, x1 = (int)fmaxf(cx, ex) + br + 6;
+        int y0 = (int)fminf(cy, ey) - br - 6, y1 = (int)fmaxf(cy, ey) + br + 6;
+        for (int y = y0; y <= y1; y++)
+            for (int x = x0; x <= x1; x++) {
+                float u = x + 0.5f - o, v = y + 0.5f - o * 1.3f;
+                float d1 = sd_capsule(u, v, cx, cy, ex, ey, 3.2f * k);
+                float dx = u - ex, dy = v - ey, d2 = sqrtf(dx * dx + dy * dy) - br;
+                if (pass == 0) { float d = fminf(d1, d2); if (d < 3 * k) put(x, y, 0, 0, 0, fminf(1, 0.5f - d / (3 * k)) * 0.4f); continue; }
+                if (d1 < 0.5f) put(x, y, 160, 128, 196, fminf(1, 0.5f - d1));
+                if (d2 < 0.5f) put(x, y, 186, 150, 222, fminf(1, 0.5f - d2));
+            }
+    }
+    disc(ex - br * 0.35f, ey - br * 0.35f, br * 0.35f, 222, 200, 245, 0.8f);   // light on the ball
+}
+
 // draw one hand: shadow, then its shapes
 static void hand(float cx, float cy, float ang, float k, bool hour)
 {
@@ -220,15 +257,6 @@ static void hand(float cx, float cy, float ang, float k, bool hour)
     }
 }
 
-static void disc(float cx, float cy, float rad, int r, int g, int b, float alpha)
-{
-    for (int y = (int)(cy - rad - 1); y <= (int)(cy + rad + 1); y++)
-        for (int x = (int)(cx - rad - 1); x <= (int)(cx + rad + 1); x++) {
-            float dx = x + 0.5f - cx, dy = y + 0.5f - cy, d = sqrtf(dx * dx + dy * dy) - rad;
-            if (d < 0.5f) put(x, y, r, g, b, (0.5f - d > 1 ? 1 : 0.5f - d) * alpha);
-        }
-}
-
 static void dial(const struct tm *t, float k, bool en, int sx, int sy, bool with_date)
 {
     float c = s_size / 2.0f, cx = c + sx, cy = c + sy;
@@ -248,6 +276,13 @@ static void dial(const struct tm *t, float k, bool en, int sx, int sy, bool with
         text_c(&F_DATE, (int)cx, (int)(cy + 88 * k), d, 255, 225, 190, 3);
     }
     float m = t->tm_min, h = (t->tm_hour % 12) + m / 60.0f;
+    if (s_theme == CLOCK_YEETI) {
+        antenna(cx, cy, m * 6 * (float)M_PI / 180, k, false);
+        antenna(cx, cy, h * 30 * (float)M_PI / 180, k, true);
+        disc(cx, cy, 13 * k, 236, 150, 170, 1.0f);   // a pink cheek
+        disc(cx - 4 * k, cy - 4 * k, 4 * k, 250, 200, 210, 0.9f);
+        return;
+    }
     hand(cx, cy, m * 6 * (float)M_PI / 180, k, false);
     hand(cx, cy, h * 30 * (float)M_PI / 180, k, true);
     disc(cx, cy, 14 * k, 38, 128, 128, 1.0f);   // the pompom

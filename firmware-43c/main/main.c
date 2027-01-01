@@ -25,6 +25,10 @@
 #include "tools.h"
 #include "esp_task_wdt.h"
 #include "nvs_flash.h"
+#include "nvs.h"
+#include <time.h>
+#include "esp_random.h"
+#include "clockface.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_adc/adc_cali.h"
 #include "esp_adc/adc_cali_scheme.h"
@@ -347,6 +351,117 @@ static bool play(const tdv_loop_t *L, bool rect_mode)
     return true;
 }
 
+// ---------------------------------------------------------------- watch mode
+// Yeeti still, with the time over her (components/clockface), redrawn once a minute to spare the battery: no
+// animation, Wi-Fi off after the grace, the screen dimmer. In the daytime (8:00-22:00) she moves a little on
+// the quarter hours (no card on this watch: no long stories); at night she sleeps at her desk and nothing
+// plays. Left with the top button (and she listens), a tap, an alarm or a message from the other character.
+// Once asked for, it is her resting state: a minute after a conversation she goes back to it.
+static int s_watch_style = CLOCK_DIGITS;   // NVS ui/wstyle
+static bool s_watch_home;                  // NVS ui/watch
+static uint16_t *s_clock_src, *s_clock_bg;
+static int s_clock_src_kind = -1, s_clock_bg_kind = -1;
+
+static void watch_save(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("ui", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "watch", s_watch_home); nvs_set_u8(h, "wstyle", s_watch_style); nvs_commit(h); nvs_close(h);
+    }
+}
+
+static void watch_load(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("ui", NVS_READONLY, &h) != ESP_OK) return;
+    uint8_t v;
+    if (nvs_get_u8(h, "watch", &v) == ESP_OK) s_watch_home = v;
+    if (nvs_get_u8(h, "wstyle", &v) == ESP_OK && v < CLOCK_NSTYLES) s_watch_style = v;
+    nvs_close(h);
+}
+
+static bool night_time(const struct tm *lt) { return lt->tm_year > 124 && (lt->tm_hour >= 22 || lt->tm_hour < 8); }
+
+static void watch_picture(bool night, bool have_sleep)
+{
+    int kind = night && have_sleep ? 1 : 0;
+    if (kind != s_clock_src_kind) {
+        s_cur_cat = -2;
+        if (kind) { play(&s_loops[s_key], false); play(&s_loops[s_endort], true); }   // night falls: she falls asleep
+        else if (s_clock_src_kind == 1 && have_sleep) play(&s_loops[s_reveil], true);  // morning: she wakes up
+        else play(&s_loops[s_key], false);
+        for (int y = 0; y < LCD_H; y++) memcpy(s_clock_src + y * FB_W, s_fb + y * FB_W, LCD_W * 2);
+        s_clock_src_kind = kind;
+        s_clock_bg_kind = -1;
+    }
+    int bk = kind * CLOCK_NSTYLES + s_watch_style;
+    if (bk != s_clock_bg_kind) {   // AMOLED: a darker picture draws less
+        int dim = s_watch_style == CLOCK_HANDS ? 55 : 75;
+        clock_make_bg(s_clock_bg, s_clock_src, FB_W, LCD_W, s_watch_style, kind ? dim * 80 / 100 : dim);
+        s_clock_bg_kind = bk;
+    }
+}
+
+static void watch_mode(bool have_sleep)
+{
+    if (g_watch_style >= 0) { s_watch_style = g_watch_style; g_watch_style = -1; }
+    if (!s_clock_src) s_clock_src = heap_caps_aligned_alloc(64, FB_W * LCD_H * 2, MALLOC_CAP_SPIRAM);
+    if (!s_clock_bg) s_clock_bg = heap_caps_aligned_alloc(64, FB_W * LCD_H * 2, MALLOC_CAP_SPIRAM);
+    if (!s_clock_src || !s_clock_bg) { ESP_LOGE(TAG, "watch mode: no memory"); return; }
+    s_watch_home = true;
+    watch_save();
+    clock_set_theme(CLOCK_YEETI);
+    ESP_LOGI(TAG, "watch mode (%s)", s_watch_style == CLOCK_HANDS ? "hands" : "digits");
+    net_session_close();
+    net_asleep();            // the relay knows; Wi-Fi off after the grace
+    g_wake_req = false;
+    g_watch = true;
+    ui_tap_t tap;
+    while (ui_get_tap(&tap, 0)) {}
+    int last_min = -2;
+    bool known_was = false;
+    for (;;) {
+        esp_task_wdt_reset();
+        if (g_wake_req) break;                 // the top button, an alarm, the other character
+        if (ui_get_tap(&tap, 250)) break;      // a tap: back to Yeeti
+        time_t now = time(NULL);
+        struct tm lt;
+        localtime_r(&now, &lt);
+        bool known = lt.tm_year > 124, night = night_time(&lt);
+        if (g_watch_style >= 0) { s_watch_style = g_watch_style; g_watch_style = -1; watch_save(); last_min = -2; }
+        int cur = known ? lt.tm_min : -1;
+        if (cur == last_min && known == known_was) continue;
+        bool first = last_min == -2;
+        last_min = cur; known_was = known;
+        if (!first && known && !night && lt.tm_min % 15 == 0) {   // the quarters: she moves a little
+            lcd_brightness(0xFF);
+            s_cur_cat = -2;
+            play(&s_loops[s_key], false);
+            s_cur_cat = CAT_IDLE;   // a tap cuts it
+            int li = s_loop_of[CAT_IDLE][esp_random() % s_nloop_of[CAT_IDLE]];
+            bool whole = play(&s_loops[li], true);
+            if (!whole || ui_tap_pending() || g_wake_req) break;
+        }
+        if (s_clock_src_kind != (night && have_sleep ? 1 : 0)) lcd_brightness(0xFF);
+        watch_picture(night, have_sleep);
+        int m = known ? lt.tm_hour * 60 + lt.tm_min : 0;   // a few pixels of drift against burn-in
+        struct tm t = lt;
+        if (!known) { t.tm_hour = 0; t.tm_min = 0; }
+        clock_draw(s_fb, FB_W, LCD_W, s_clock_bg, &t, s_watch_style, false, m % 5 - 2, (m / 5) % 5 - 2, known);
+        lcd_push(0, 0, LCD_W, LCD_H);
+        lcd_brightness(night ? 0x26 : 0x66);   // 15 % at night, 40 % by day
+        if (first) ESP_LOGI(TAG, "watch face up (%s, %s)", known ? "clock set" : "clock not set yet", night ? "night" : "day");
+    }
+    g_watch = false;
+    while (ui_get_tap(&tap, 0)) {}
+    ESP_LOGI(TAG, "watch mode left");
+    lcd_brightness(0xFF);
+    s_cur_cat = -2;
+    play(&s_loops[s_key], false);   // back to Yeeti
+    g_wake_req = false;
+    net_awake();                    // Wi-Fi back (a conversation opens with it when the button was pressed)
+}
+
 void app_main(void)
 {
     // window to reflash over USB if anything below wedges the chip
@@ -411,11 +526,31 @@ void app_main(void)
     for (int c = 0; c < 4; c++) if (!s_nloop_of[c]) { s_loop_of[c][0] = s_loop_of[CAT_IDLE][0]; s_nloop_of[c] = 1; }
 
     play(&s_loops[s_key], false);   // neutral pose, full screen
+    watch_load();
     net_start();
     esp_task_wdt_add(NULL);   // display loop must never block > 5 s: panic with a backtrace instead of freezing
     int64_t last_log = 0;
     for (unsigned turn = 0;; turn++) {
         ui_tap_t tap;
+        {   // watch mode: asked by voice (once her sentence has been spoken), or her resting state again a minute
+            // after a conversation or a touch
+            static int64_t quiet, touched;
+            int64_t now = esp_timer_get_time();
+            if (g_watch_home >= 0) { s_watch_home = g_watch_home; g_watch_home = -1; watch_save(); }
+            if (audio_play_buffered_ms() > 0 || g_ringing || net_session_active()) quiet = now;
+            if (ui_tap_pending()) touched = now;
+            int64_t in = audio_last_in_us();
+            bool go = g_watch_req && audio_play_buffered_ms() == 0 &&
+                      (in > g_watch_req_t ? now - in > 1200000 : now - g_watch_req_t > 8000000);
+            if (!go && s_watch_home && !g_watch_req && !g_sleep && !g_sleep_req && !g_ringing && !net_session_active() &&
+                now - net_last_activity() > 60000000 && now - quiet > 60000000 && now - touched > 60000000)
+                go = true;
+            if (go) {
+                g_watch_req = false;
+                watch_mode(have_sleep);
+                continue;
+            }
+        }
         if (tools_sleep_ready()) {   // asked by voice: sleep once the goodbye has played
             g_sleep_req = false;
             g_sleep = true;
@@ -442,6 +577,7 @@ void app_main(void)
                 // asleep: close any conversation, dim the neutral pose, wait for a tap or the top button
                 net_session_close();
                 net_asleep();
+                if (s_watch_home) { s_watch_home = false; watch_save(); }   // put to sleep: the watch face is no longer home
                 ESP_LOGI(TAG, "sleep");
                 while (ui_get_tap(&tap, 200)) {}   // drop the tap that chose Dodo
                 if (have_sleep) {

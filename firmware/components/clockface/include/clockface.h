@@ -8,6 +8,9 @@
 #include <time.h>
 
 enum { CLOCK_DIGITS = 0, CLOCK_HANDS = 1, CLOCK_NSTYLES };
+// whose hands: Lapinoo's (a carrot and an ear, his pompom) or Yeeti's (her two antennae, a pink cheek)
+enum { CLOCK_LAPINOO = 0, CLOCK_YEETI = 1 };
+void clock_set_theme(int theme);
 
 // dst = src darkened to dim_pct %, plus the veil under the digits for CLOCK_DIGITS (size x size, same stride)
 void clock_make_bg(uint16_t *dst, const uint16_t *src, int stride, int size, int style, int dim_pct);
