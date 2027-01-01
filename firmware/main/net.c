@@ -1087,8 +1087,9 @@ static void session_task(void *arg)
                     || now - played_due > 10000000) played_due = 0;
             }
         }
-        if (g_sleep && s_asleep && !s_wifi_off && esp_timer_get_time() - s_asleep_at > WIFI_GRACE_S * 1000000LL) wifi_off();
-        if (g_sleep) continue;   // Wi-Fi is off (or about to be): no roaming, no stats, no conversation
+        // asleep or on the watch face (net_sleep): Wi-Fi off once the grace is over
+        if ((g_sleep || g_watch) && s_asleep && !s_wifi_off && esp_timer_get_time() - s_asleep_at > WIFI_GRACE_S * 1000000LL) wifi_off();
+        if (g_sleep || (g_watch && s_asleep)) continue;   // Wi-Fi is off (or about to be): no roaming, no stats, no conversation
         if (audio_play_buffered_ms() > 0) s_last_activity = esp_timer_get_time();   // silence counts from the end of playback
         {   // roaming, only between conversations
             static int64_t last_roam;

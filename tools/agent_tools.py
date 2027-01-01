@@ -87,8 +87,11 @@ TOOLS = [
                 "(une petite animation chaque quart d'heure, une histoire chaque heure, rien la nuit). Appelle-le quand on te dit "
                 "« affiche l'heure », « mode montre », « montre-moi l'heure », « redeviens une montre »... (pour « quelle heure est-il ? », "
                 "dis simplement l'heure avec get_time). Après l'appel, dis une phrase très courte : la conversation se ferme et la "
-                "montre affiche l'heure. style : chiffres (grands chiffres) ou aiguilles (horloge à aiguilles), seulement si on le précise.",
-                {"style": S("Facultatif : chiffres ou aiguilles", enum=["chiffres", "aiguilles"])}),
+                "montre affiche l'heure. style : chiffres (grands chiffres) ou aiguilles (horloge à aiguilles), seulement si on le précise. "
+                "Une fois demandé, le mode montre revient de lui-même une minute après chaque conversation ; si on te dit de ne plus "
+                "repasser en montre (« reste comme ça », « plus de mode montre », « arrête le mode montre »), appelle-le avec actif=false.",
+                {"actif": {"type": "boolean", "description": "true (par défaut) pour afficher l'heure, false pour ne plus revenir à l'heure de lui-même"},
+                 "style": S("Facultatif : chiffres ou aiguilles", enum=["chiffres", "aiguilles"])}),
     client_tool("cancel_timers", "Annule tous les minuteurs et réveils."),
     # run by the relay (Tavily, then Brave, then Exa), not by the watch
     client_tool("web_search", "Cherche sur le web une information récente ou que tu ne connais pas (météo, résultats, prix, "

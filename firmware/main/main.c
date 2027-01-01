@@ -960,16 +960,19 @@ static void bar_refresh(bool force) { (void)force; }
 #endif
 
 // ---------------------------------------------------------------- little stories (story.c)
+static bool s_story_tapped;    // the last story was ended by a tap (the watch face leaves on it too)
 static bool story_stop(void)   // a tap, a conversation or sleep ends the story
 {
     ui_tap_t t;
-    return ui_get_tap(&t, 0) || net_session_active() || g_sleep || g_ringing;
+    if (ui_get_tap(&t, 0)) { s_story_tapped = true; return true; }
+    return net_session_active() || g_sleep || g_ringing;
 }
 
 static bool play_story(void)
 {
     if (s_sfx_on || !story_count()) return false;
     story_io_t io = {.fb = s_fb, .stride = FB_W, .size = LCD_W, .push = lcd_push, .stop = story_stop};
+    s_story_tapped = false;
     bool ok = story_play(&io, -1);
     if (ok) {
         s_cur_cat = -2;
@@ -1146,6 +1149,7 @@ static void watch_mode(bool have_sleep)
         // daytime, once the face is up: a story on the hour, a surprise on the quarters (not on a low battery)
         if (!first && !redraw && known && !night && (batt_pct() < 0 || batt_pct() >= 15 || on_usb())) {
             bool played = false;
+            s_story_tapped = false;
             if (lt.tm_min == 0 && story_count() && !s_sfx_on) {
                 backlight(s_bright);
                 stories_told_add(lt.tm_yday);   // counts in the day's stories: the two a day outside watch mode stay two
@@ -1157,7 +1161,7 @@ static void watch_mode(bool have_sleep)
                 play(&s_loops[s_key], false);
                 played = play_extra(false);
             }
-            if (played && (g_wake_req || ui_tap_pending())) break;
+            if (s_story_tapped || (played && (g_wake_req || ui_tap_pending()))) break;   // touched: back to Lapinou
             if (played) {   // a story takes minutes: the face shows the time it is now
                 now = time(NULL);
                 localtime_r(&now, &lt);
