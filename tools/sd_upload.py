@@ -14,7 +14,10 @@ if sys.argv[2] == '--dir':
     jobs = [(p, sys.argv[3] + '/' + os.path.basename(p)) for p in sys.argv[4:]]
 else:
     jobs = [(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else os.path.basename(sys.argv[2]))]
-s = serial.Serial(port, 115200, timeout=0.05)
+s = serial.Serial(None, 115200, timeout=0.05)
+s.port = port
+s.dtr = False; s.rts = False   # set before opening: a DTR/RTS pulse on open can drop the ESP32-S3 into download mode
+s.open()
 boot = b''   # opening the port may restart the watch: wait for its console
 t_end = time.time() + 30
 while time.time() < t_end and b'press the top button' not in boot:
