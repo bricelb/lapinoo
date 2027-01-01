@@ -128,6 +128,17 @@ int story_count(void)
     return s_count;
 }
 
+// keep ~400 ms of sound queued
+static void refill(FILE *snd, int16_t *pcm, bool *end, int64_t *written_ms)
+{
+    while (!*end && audio_sfx_buffered_ms() < 400) {
+        size_t r = fread(pcm, 2, 1600, snd);
+        if (!r) { *end = true; break; }
+        audio_sfx_write(pcm, r * 2);
+        *written_ms += r / 16;
+    }
+}
+
 bool story_play(const story_io_t *io, int k)
 {
     int n_st = story_count();
@@ -187,13 +198,7 @@ bool story_play(const story_io_t *io, int k)
     d.want = 0; d.slot = 0;
     xSemaphoreGive(d.go);
     for (;;) {
-        // keep ~400 ms of sound queued
-        while (!snd_end && audio_sfx_buffered_ms() < 400) {
-            size_t r = fread(pcm, 2, 1600, snd);
-            if (!r) { snd_end = true; break; }
-            audio_sfx_write(pcm, r * 2);
-            written_ms += r / 16;
-        }
+        refill(snd, pcm, &snd_end, &written_ms);
         xSemaphoreTake(d.done, portMAX_DELAY);   // the frame asked for is decoded
         int s = d.slot, f = d.got[s];
         // where the sound is now (before it starts, the clock runs from t0)
@@ -211,10 +216,18 @@ bool story_play(const story_io_t *io, int k)
         esp_task_wdt_reset();
         if (last) break;
         // early: wait until the sound reaches the next frame
+        // (keep the sound fed and the tap heard: at a low frame rate this wait outlasts the queue)
         for (;;) {
+            refill(snd, pcm, &snd_end, &written_ms);
             at = snd ? written_ms - audio_sfx_buffered_ms() : (esp_timer_get_time() - t0) / 1000;
             if (at * fps / 1000 >= next || (snd && audio_sfx_buffered_ms() == 0 && snd_end)) break;
+            if (io->stop && io->stop()) { stopped = true; break; }
+            esp_task_wdt_reset();
             vTaskDelay(pdMS_TO_TICKS(5));
+        }
+        if (stopped) {   // the decode asked for above is still pending: wait for it
+            xSemaphoreTake(d.done, portMAX_DELAY);
+            break;
         }
     }
     // (no decode is pending here: each turn starts by taking the one it asked for)
