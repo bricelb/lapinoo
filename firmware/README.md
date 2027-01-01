@@ -70,6 +70,7 @@ python3 ../tools/make_font.py Fredoka-SemiBold.ttf 28 main/font_title.h FT
 | `lapinoo/jeu.tdv`, `reglages.tdv`, `peintre.tdv`, `histoire.tdv` | scènes de jeu, réglages, peintre, histoire |
 | `lapinoo/snd/<boucle>.pcm` | son joué avec la boucle de même nom (PCM16 mono 16 kHz) |
 | `lapinoo/photos/pNN.jpg` | tableaux du chevalet (JPEG 360 px) |
+| `lapinoo/contes/cNN.mjp` + `cNN.pcm` | petites histoires sonorisées (`../tools/encode_story.py`) : 2 par jour au hasard (9 h-15 h, 15 h-21 h), et 1 fois sur 10 en touchant le tableau |
 
 `../tools/sd_upload.py PORT fichier [nom]` copie un fichier sur la carte par l'USB, sans la retirer
 (`--dir snd *.pcm` pour les sons). Sans carte, la montre fonctionne avec le seul pack en flash.

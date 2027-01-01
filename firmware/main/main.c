@@ -37,6 +37,7 @@
 #include "freertos/idf_additions.h"
 #include "nvs_flash.h"
 #include "motion.h"
+#include "story.h"
 
 // Battery: BQ27220 fuel gauge at 0x55 on the shared I2C bus (opened by the codec init).
 static i2c_master_dev_handle_t s_gauge;
@@ -780,6 +781,40 @@ static void show_photo(void)
 
 static void push_all(void) { lcd_push(0, 0, LCD_W, LCD_H); }
 
+// ---------------------------------------------------------------- little stories (story.c)
+static bool story_stop(void)   // a tap, a conversation or sleep ends the story
+{
+    ui_tap_t t;
+    return ui_get_tap(&t, 0) || net_session_active() || g_sleep || g_ringing;
+}
+
+static bool play_story(void)
+{
+    if (s_sfx_on || !story_count()) return false;
+    story_io_t io = {.fb = s_fb, .stride = FB_W, .size = LCD_W, .push = lcd_push, .stop = story_stop};
+    bool ok = story_play(&io, -1);
+    if (ok) {
+        s_cur_cat = -2;
+        play(&s_loops[s_key], false);   // back to the rabbit
+    }
+    return ok;
+}
+
+// how many stories were told today (kept across restarts, so a reboot does not tell two more)
+static int story_day_load(int yday)
+{
+    nvs_handle_t h;
+    uint16_t d = 0xffff; uint8_t n = 0;
+    if (nvs_open("ui", NVS_READONLY, &h) == ESP_OK) { nvs_get_u16(h, "st_day", &d); nvs_get_u8(h, "st_n", &n); nvs_close(h); }
+    return d == yday ? n : 0;
+}
+
+static void story_day_save(int yday, int n)
+{
+    nvs_handle_t h;
+    if (nvs_open("ui", NVS_READWRITE, &h) == ESP_OK) { nvs_set_u16(h, "st_day", yday); nvs_set_u8(h, "st_n", n); nvs_commit(h); nvs_close(h); }
+}
+
 // "Power Off": screen, sound and Wi-Fi off, deep sleep until the top button is pressed (then a fresh start)
 static void power_off(void)
 {
@@ -945,7 +980,11 @@ void app_main(void)
             int z = s_cats == &s_flash_cats ? zone_at(tap.x, tap.y) : Z_LAPTOP;
             ESP_LOGI(TAG, "touch (%d,%d): %s", tap.x, tap.y, ZONE_NAMES[z]);
             if (z == Z_NONE) continue;
-            if (z == Z_PAINTING) { show_photo(); continue; }
+            if (z == Z_PAINTING) {   // one time in ten, a little story instead of a photo
+                if (esp_random() % 10 == 0 && play_story()) continue;
+                show_photo();
+                continue;
+            }
             if (z == Z_LAMP) {
                 if (play_named("eteint")) { lamp = true; g_sleep = true; }
                 else continue;
@@ -1130,6 +1169,29 @@ void app_main(void)
             } else if (waiting && !filled && !s_sfx_on && !g_show[0] && now - wait_since > 3000000 && now - said_t > 4000000) {   // (a mime fills it already)
                 phrase_play('w');
                 filled = true; said_t = now;
+            }
+        }
+        {   // two little stories a day, at random times (one between 9:00 and 15:00, one between 15:00 and 21:00);
+            // missed while he sleeps, a story is told the next time he is awake and idle, until 21:30
+            static int day = -1, told, slot_min[2];
+            time_t t = time(NULL);
+            struct tm lt;
+            localtime_r(&t, &lt);
+            if (lt.tm_year > 124 && story_count()) {
+                if (lt.tm_yday != day) {
+                    day = lt.tm_yday;
+                    told = story_day_load(day);
+                    slot_min[0] = 9 * 60 + esp_random() % 360;
+                    slot_min[1] = 15 * 60 + esp_random() % 360;
+                }
+                int m = lt.tm_hour * 60 + lt.tm_min;
+                if (told < 2 && m >= slot_min[told] && m < 21 * 60 + 30 && c == CAT_IDLE && s_cats == &s_flash_cats &&
+                    !net_session_active() && !net_duo_busy() && !g_sleep && !g_game && !g_story && !g_ringing && !s_sfx_on &&
+                    audio_play_buffered_ms() == 0) {
+                    told++;
+                    story_day_save(day, told);
+                    if (play_story()) continue;
+                }
             }
         }
         {   // now and then at rest, a little surprise from the card
