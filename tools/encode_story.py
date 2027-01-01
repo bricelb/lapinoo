@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Encode a story video for the Lapinoo watches' SD card.
 
-  encode_story.py in.mp4 out_prefix --size 360 --fps 20 --q 5
+  encode_story.py in.mp4 out_prefix --size 360 --fps 20 --q 5 [--crop x:y:size]
 
 Writes out_prefix.mjp and out_prefix.pcm.
 .mjp layout (little endian): 'MJP1', u16 width, u16 height, u16 fps, u16 0, u32 frames,
@@ -14,10 +14,12 @@ p = argparse.ArgumentParser()
 p.add_argument('src'); p.add_argument('out')
 p.add_argument('--size', type=int, default=360); p.add_argument('--fps', type=int, default=20)
 p.add_argument('--q', type=int, default=5)
+p.add_argument('--crop', help='x:y:size of a round picture inside the video, to fill the screen with it')
 a = p.parse_args()
 S = a.size
 with tempfile.TemporaryDirectory() as t:
-    vf = (f"fps={a.fps},scale={S}:{S}:flags=lanczos,format=yuv420p,"
+    crop = 'crop=%s:%s:%s:%s,' % tuple(a.crop.split(':')[i] for i in (2, 2, 0, 1)) if a.crop else ''
+    vf = (f"{crop}fps={a.fps},scale={S}:{S}:flags=lanczos,format=yuv420p,"
           f"geq=lum='if(lte(hypot(X-{S/2}+0.5,Y-{S/2}+0.5),{S/2}),lum(X,Y),0)':"
           f"cb='if(lte(hypot(2*X-{S/2}+1,2*Y-{S/2}+1),{S/2}),cb(X,Y),128)':"
           f"cr='if(lte(hypot(2*X-{S/2}+1,2*Y-{S/2}+1),{S/2}),cr(X,Y),128)'")
