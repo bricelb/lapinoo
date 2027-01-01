@@ -1173,6 +1173,9 @@ static void watch_mode(bool have_sleep)
     }
     g_watch = false;
     audio_aec_pause(false);
+    heap_caps_free(s_clock_src); heap_caps_free(s_clock_bg);   // the face's two pictures: memory back for the rest
+    s_clock_src = s_clock_bg = NULL;
+    s_clock_src_kind = s_clock_bg_kind = -1;
     while (ui_get_tap(&tap, 0)) {}
     ESP_LOGI(TAG, "watch mode left (%s)", net_session_active() ? "button: talking" : g_ringing ? "alarm" : "tap");
     backlight(s_bright);

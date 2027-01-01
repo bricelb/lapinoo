@@ -469,6 +469,9 @@ static void watch_mode(bool have_sleep)
     g_watch = false;
     while (ui_get_tap(&tap, 0)) {}
     ESP_LOGI(TAG, "watch mode left");
+    heap_caps_free(s_clock_src); heap_caps_free(s_clock_bg);   // the face's two pictures: memory back for the rest
+    s_clock_src = s_clock_bg = NULL;
+    s_clock_src_kind = s_clock_bg_kind = -1;
     lcd_brightness(0xFF);
     s_cur_cat = -2;
     play(&s_loops[s_key], false);   // back to Yeeti
