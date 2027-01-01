@@ -15,6 +15,8 @@
 #include "esp_vfs_fat.h"
 #include "sdmmc_cmd.h"
 #include "driver/sdmmc_host.h"
+#include "driver/gpio.h"
+#include "board.h"
 #include "sdcard.h"
 
 static const char *TAG = "sd";
@@ -76,8 +78,14 @@ void sd_start(void)
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     host.max_freq_khz = SDMMC_FREQ_HIGHSPEED;   // 40 MHz
     sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
+#if defined(BOARD_06)
+    slot.width = 1;   // the 2.06 wires the card for 1 bit: CLK 2, CMD 1, D0 3 (D3/CS on 17, held high)
+    slot.clk = 2; slot.cmd = 1; slot.d0 = 3;
+    gpio_set_direction(17, GPIO_MODE_OUTPUT); gpio_set_level(17, 1);
+#else
     slot.width = 4;
     slot.clk = 15; slot.cmd = 14; slot.d0 = 16; slot.d1 = 17; slot.d2 = 12; slot.d3 = 13;
+#endif
     slot.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
     esp_vfs_fat_sdmmc_mount_config_t mc = {.format_if_mount_failed = false, .max_files = 8, .allocation_unit_size = 16 * 1024};
     esp_err_t err = esp_vfs_fat_sdmmc_mount(MOUNT, &host, &slot, &mc, &s_card);
@@ -97,10 +105,11 @@ void sd_bench(const void *flash_map, size_t flash_len)
 {
     if (!s_card) return;
     struct stat st;
-    if (stat(PACK, &st) != 0) return;
+    const char *path = PACK;   // the pack copy, else a scene pack: whichever the card holds
+    if (stat(path, &st) != 0) { path = MOUNT "/lapinoo/jeu.tdv"; if (stat(path, &st) != 0) return; }
     uint8_t *buf = heap_caps_malloc(CHUNK, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
     uint8_t *pb = heap_caps_malloc(CHUNK, MALLOC_CAP_SPIRAM);
-    FILE *f = fopen(PACK, "rb");
+    FILE *f = fopen(path, "rb");
     if (!buf || !pb || !f) { if (f) fclose(f); free(buf); free(pb); return; }
     // 1) sequential read, 64 KB chunks
     int64_t t0 = esp_timer_get_time();

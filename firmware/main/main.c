@@ -1,4 +1,5 @@
-// Lapinoo on the Waveshare ESP32-S3-Touch-LCD-1.85B (ST77916 QSPI LCD, 360x360, LEDC backlight).
+// Lapinoo on the Waveshare ESP32-S3-Touch-LCD-1.85B (ST77916 QSPI LCD, 360x360, LEDC backlight), or, built with
+// -DLAPINOO_BOARD=06, on the ESP32-S3-Touch-AMOLED-2.06 (CO5300 QSPI AMOLED 410x502, AXP2101 power chip): see board.h.
 // Plays the TDV1 tile-delta pack (asset/encode_td.py) from the "avatar" flash
 // partition at 25 fps and logs timings. Each loop plays twice: first pass pushes
 // the whole 466x466 frame, second pass pushes only the bounding rectangle of
@@ -18,8 +19,13 @@
 #include "driver/spi_master.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
+#include "board.h"
+#if defined(BOARD_06)
+#include "esp_lcd_sh8601.h"
+#else
 #include "esp_lcd_st77916.h"
 #include "st77916_init.h"
+#endif
 #include "driver/ledc.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
@@ -38,6 +44,44 @@
 #include "nvs_flash.h"
 #include "motion.h"
 
+#if defined(BOARD_06)
+// Battery: AXP2101 power chip at 0x34 on the shared I2C bus (opened by the codec init). It gives the battery
+// voltage (ADC), whether USB power is present and whether it charges; no current. The charge in % comes from
+// the voltage, with the same Li-ion curve as the 85B.
+static i2c_master_dev_handle_t s_pmu;
+static int pmu_rd(uint8_t reg)
+{
+    uint8_t v;
+    if (!s_pmu || i2c_master_transmit_receive(s_pmu, &reg, 1, &v, 1, 50) != ESP_OK) return -1;
+    return v;
+}
+static void pmu_wr(uint8_t reg, uint8_t v)
+{
+    uint8_t b[2] = {reg, v};
+    if (s_pmu) i2c_master_transmit(s_pmu, b, 2, 50);
+}
+static void batt_init(void)
+{
+    i2c_master_bus_handle_t bus = get_i2c_bus_handle(0);
+    if (!bus) return;
+    i2c_device_config_t dc = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = 0x34, .scl_speed_hz = 400000};
+    if (i2c_master_bus_add_device(bus, &dc, &s_pmu) != ESP_OK) { s_pmu = NULL; return; }
+    int id = pmu_rd(0x03);   // chip id: 0x4A for the AXP2101
+    if (id < 0) { ESP_LOGE("batt", "AXP2101 not answering"); s_pmu = NULL; return; }
+    int adc = pmu_rd(0x30);
+    if (adc >= 0) pmu_wr(0x30, adc | 0x01);   // battery voltage measurement on
+    ESP_LOGI("batt", "AXP2101 id 0x%02x", id);
+}
+int batt_mv(void)
+{
+    int h = pmu_rd(0x34), l = pmu_rd(0x35);
+    return h < 0 || l < 0 ? -1 : ((h & 0x1F) << 8) | l;
+}
+static bool pmu_vbus(void) { int v = pmu_rd(0x00); return v >= 0 && (v & 0x20); }
+static int pmu_chg(void) { int v = pmu_rd(0x01); return v < 0 ? -1 : (v >> 5) & 3; }   // 1 charging, 2 discharging, 0 standby
+// no current sensor: an estimate for the voltage correction and the "Charging" label
+int batt_ma(void) { int c = pmu_chg(); return c == 1 ? 300 : pmu_vbus() ? 0 : -250; }
+#else
 // Battery: BQ27220 fuel gauge at 0x55 on the shared I2C bus (opened by the codec init).
 static i2c_master_dev_handle_t s_gauge;
 static void batt_init(void)
@@ -55,6 +99,7 @@ static int gauge_u16(uint8_t reg)
 }
 int batt_mv(void) { return gauge_u16(0x08); }        // Voltage()
 int batt_ma(void);
+#endif
 // Charge in %, from the voltage. The gauge's own StateOfCharge() is not usable on this board: it read 30 %
 // at 4.13-4.16 V after hours on USB (full), and 24 % at 3.92 V on battery; it was never set up for this
 // cell. The open-circuit voltage is estimated by taking out the drop across the cell's resistance
@@ -81,6 +126,25 @@ int batt_pct(void)
     pct = p;
     return pct;
 }
+#if defined(BOARD_06)
+void batt_dump(void)   // USB console "batt"
+{
+    ESP_LOGI("batt", "voltage %d mV, status1 0x%02x status2 0x%02x, AXP gauge %d %% | estimate %d %%",
+             batt_mv(), pmu_rd(0x00), pmu_rd(0x01), pmu_rd(0xA4), batt_pct());
+}
+static bool on_usb(void)
+{
+    static int64_t t;
+    static bool usb;
+    int64_t now = esp_timer_get_time();
+    if (t && now - t < 2000000) return usb;
+    t = now;
+    bool u = pmu_vbus();
+    if (u != usb || now < 3000000) ESP_LOGI("bench", "power: %s", u ? "USB-C (no auto-sleep)" : "battery (sleep after 3 min)");
+    usb = u;
+    return usb;
+}
+#else
 void batt_dump(void)   // USB console "batt": the gauge's raw registers next to our estimate
 {
     ESP_LOGI("batt", "voltage %d mV, current %d mA, status 0x%04x, gauge SOC %d %%, remaining %d mAh, full %d mAh, "
@@ -104,16 +168,27 @@ static bool on_usb(void)
     usb = u;
     return usb;
 }
+#endif
 
 static const char *TAG = "bench";
 
-#define LCD_W 360
-#define LCD_H 360
-#define FB_W 368                 // framebuffer stride (23 tiles)
+#define LCD_W ANIM_W             // the animation square
+#define LCD_H ANIM_W
 #define T 16
-#define TX 23
+#define TX ((ANIM_W + T - 1) / T)   // tiles per row: 23 (85B), 26 (06)
+#define FB_W (TX * T)            // framebuffer stride: 368 (85B), 416 (06)
+#if defined(BOARD_06)
+#define FB_H SCREEN_H            // the framebuffer holds the whole panel: animation, then the button bar
+#else
+#define FB_H FB_W
+#endif
+#define FB_ANIM (FB_W * FB_W)    // pixels of the animation part (cleared before a key frame)
 #define LCD_HOST SPI2_HOST
+#if defined(BOARD_06)
+#define LCD_PCLK_HZ (40 * 1000 * 1000)   // CO5300: 40 MHz like the 1.43C and the Waveshare board pack
+#else
 #define LCD_PCLK_HZ (80 * 1000 * 1000)
+#endif
 #define BOUNCE_N 3
 #define BOUNCE_BYTES (LCD_W * 8 * 2)    // 8 rows x 3 = 17 KB internal RAM: TLS to the relay fails below ~30 KB free
 #define PIN_BL 5
@@ -162,6 +237,73 @@ static bool IRAM_ATTR on_trans_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_
 }
 
 static uint8_t s_bright = 0xFF;   // user brightness (agent tool), kept in NVS
+static void lcd_wait_idle(void);
+#if defined(BOARD_06)
+// CO5300 AMOLED: no backlight, the panel's own brightness register (0x51)
+static void backlight(uint8_t v)   // 0..255
+{
+    lcd_wait_idle();
+    esp_lcd_panel_io_tx_param(s_io, (0x02 << 24) | (0x51 << 8), &v, 1);
+}
+
+// init sequence and 22-column offset from the Waveshare board pack (waveshare_boards 0.3.9,
+// waveshare_amoled_2_06_display.h), without its last "brightness 100 %": the brightness is set once the first
+// frame is on the panel
+static const sh8601_lcd_init_cmd_t lcd_init_cmds[] = {
+    {0x11, NULL, 0, 120},
+    {0xC4, (const uint8_t[]){0x80}, 1, 0},
+    {0x44, (const uint8_t[]){0x01, 0xD1}, 2, 0},
+    {0x35, (const uint8_t[]){0x00}, 1, 0},
+    {0x53, (const uint8_t[]){0x20}, 1, 10},
+    {0x63, (const uint8_t[]){0xFF}, 1, 10},
+    {0x51, (const uint8_t[]){0x00}, 1, 10},
+    {0x2A, (const uint8_t[]){0x00, 0x16, 0x01, 0xAF}, 4, 0},
+    {0x2B, (const uint8_t[]){0x00, 0x00, 0x01, 0xF5}, 4, 0},
+    {0x29, NULL, 0, 10},
+};
+
+static void lcd_init(void)
+{
+    // pins from the Waveshare 2.06 board pack: QSPI CLK 11, D0-D3 4/5/6/7, CS 12, RST 8
+    spi_bus_config_t bus = {
+        .sclk_io_num = 11, .data0_io_num = 4, .data1_io_num = 5,
+        .data2_io_num = 6, .data3_io_num = 7,
+        .data4_io_num = -1, .data5_io_num = -1, .data6_io_num = -1, .data7_io_num = -1,
+        .max_transfer_sz = BOUNCE_BYTES + 64,
+        .flags = SPICOMMON_BUSFLAG_QUAD,
+    };
+    ESP_ERROR_CHECK(spi_bus_initialize(LCD_HOST, &bus, SPI_DMA_CH_AUTO));
+    esp_lcd_panel_io_spi_config_t io_cfg = {
+        .cs_gpio_num = 12, .dc_gpio_num = -1, .spi_mode = 0,
+        .pclk_hz = LCD_PCLK_HZ, .trans_queue_depth = BOUNCE_N,
+        .on_color_trans_done = on_trans_done,
+        .lcd_cmd_bits = 32, .lcd_param_bits = 8,
+        .flags.quad_mode = true,
+    };
+    ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(LCD_HOST, &io_cfg, &s_io));
+    sh8601_vendor_config_t vendor = {
+        .init_cmds = lcd_init_cmds,
+        .init_cmds_size = sizeof(lcd_init_cmds) / sizeof(lcd_init_cmds[0]),
+        .flags.use_qspi_interface = 1,
+    };
+    esp_lcd_panel_dev_config_t pcfg = {
+        .reset_gpio_num = 8, .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
+        .bits_per_pixel = 16, .vendor_config = &vendor,
+    };
+    ESP_ERROR_CHECK(esp_lcd_new_panel_sh8601(s_io, &pcfg, &s_panel));
+    ESP_ERROR_CHECK(esp_lcd_panel_reset(s_panel));
+    ESP_ERROR_CHECK(esp_lcd_panel_init(s_panel));
+    ESP_ERROR_CHECK(esp_lcd_panel_set_gap(s_panel, 22, 0));   // the visible columns start at column 22
+    esp_lcd_panel_disp_on_off(s_panel, true);
+    ESP_LOGI(TAG, "CO5300 AMOLED 410x502 ready");
+
+    s_bounce_free = xSemaphoreCreateCounting(BOUNCE_N, BOUNCE_N);
+    for (int i = 0; i < BOUNCE_N; i++) {
+        s_bounce[i] = heap_caps_aligned_alloc(64, BOUNCE_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        assert(s_bounce[i]);
+    }
+}
+#else
 static void backlight(uint8_t v)   // 0..255
 {
     ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, v * 1023 / 255);
@@ -231,6 +373,7 @@ static void lcd_init(void)
         assert(s_bounce[i]);
     }
 }
+#endif
 
 static void lcd_wait_idle(void)
 {
@@ -569,7 +712,7 @@ static bool play(const tdv_loop_t *L, bool rect_mode)
         }
         int64_t t0 = esp_timer_get_time();
         next = (t0 > next ? t0 : next) + FRAME_US;
-        if (f == 0 && (L->flags & 1)) memset(s_fb, 0, FB_W * FB_W * 2);  // key frame: clear to black
+        if (f == 0 && (L->flags & 1)) memset(s_fb, 0, FB_ANIM * 2);  // key frame: clear to black
         int bx0, by0, bx1, by1;
         if (s->ok) blit(s, &bx0, &by0, &bx1, &by1); else bx1 = -1;
         int64_t t1 = esp_timer_get_time();
@@ -696,6 +839,7 @@ static const struct { int z, x0, y0, x1, y1; } ZONES[] = {
 };
 static int zone_at(int x, int y)
 {
+    x = x * 360 / ANIM_W; y = y * 360 / ANIM_W;   // the zones are in 360 px picture coordinates
     for (size_t i = 0; i < sizeof(ZONES) / sizeof(ZONES[0]); i++)
         if (x >= ZONES[i].x0 && x < ZONES[i].x1 && y >= ZONES[i].y0 && y < ZONES[i].y1) return ZONES[i].z;
     return Z_NONE;
@@ -733,7 +877,8 @@ static void touch_reaction(int z)
     for (int i = 0; i < n; i++) if (play_show(R[z][(k + i) % n])) return;   // the first one the card has
 }
 
-// the painting: a funny holiday photo of Lapinou for a second (/sdcard/lapinoo/photos/pNN.jpg, 360 px JPEG)
+// the painting: a funny holiday photo of Lapinou for a second (/sdcard/lapinoo/photos/pNN.jpg, JPEG of the
+// animation's size: 360 px on the 85B, 410 px on the 06)
 static void show_photo(void)
 {
     static int count = -1, last = -1;
@@ -780,14 +925,34 @@ static void show_photo(void)
 
 static void push_all(void) { lcd_push(0, 0, LCD_W, LCD_H); }
 
+#if defined(BOARD_06)
+// the button bar under the animation: redrawn when what it shows changes (or when asked)
+static void bar_refresh(bool force)
+{
+    static ui_bar_t last;
+    static int last_vol = -1;
+    static bool drawn;
+    char ssid[33] = "";
+    int rssi = 0;
+    if (!g_sleep) net_wifi_status(ssid, sizeof(ssid), &rssi);
+    ui_bar_t b = {.asleep = g_sleep, .bright_max = s_bright >= 250, .wifi_ok = g_sleep ? last.wifi_ok : ssid[0] != 0};
+    if (!force && drawn && !memcmp(&b, &last, sizeof(b)) && last_vol == ui_level()) return;
+    last = b; last_vol = ui_level(); drawn = true;
+    ui_bar_draw(s_fb, FB_W, &b);
+    lcd_push(0, BAR_Y, LCD_W, SCREEN_H);
+}
+#else
+static void bar_refresh(bool force) { (void)force; }
+#endif
+
 // "Power Off": screen, sound and Wi-Fi off, deep sleep until the top button is pressed (then a fresh start)
 static void power_off(void)
 {
     ESP_LOGI(TAG, "power off (press the top button to start again)");
     net_power_off();
     audio_set_volume(0);
-    memset(s_fb, 0, FB_W * FB_W * 2);
-    lcd_push(0, 0, LCD_W, LCD_H);
+    memset(s_fb, 0, FB_W * FB_H * 2);
+    lcd_push(0, 0, LCD_W, SCREEN_H);
     backlight(0);
     while (gpio_get_level(GPIO_NUM_0) == 0) vTaskDelay(pdMS_TO_TICKS(50));   // the finger may still be on it
     vTaskDelay(pdMS_TO_TICKS(300));
@@ -823,16 +988,31 @@ void app_main(void)
     if (!part) { ESP_LOGE(TAG, "no 'avatar' partition"); return; }
     esp_partition_mmap_handle_t mh;
     const void *map;
-    esp_err_t err = esp_partition_mmap(part, 0, part->size, ESP_PARTITION_MMAP_DATA, &map, &mh);
-    if (err != ESP_OK) { ESP_LOGE(TAG, "mmap of %" PRIu32 " KB failed: %s", part->size / 1024, esp_err_to_name(err)); return; }
+    // map only the pack, not the whole partition: the 06's 28 MB partition is bigger than the free MMU window
+    uint32_t map_len = part->size;
+    {
+        tdv_hdr_t h;
+        if (esp_partition_read(part, 0, &h, sizeof h) == ESP_OK && !memcmp(h.magic, "TDV1", 4) && h.nloops && h.nloops < 256) {
+            uint32_t end = 0;
+            for (int i = 0; i < h.nloops; i++) {
+                tdv_loop_t L;
+                if (esp_partition_read(part, sizeof h + i * sizeof L, &L, sizeof L) != ESP_OK) break;
+                if (L.offset + L.size > end) end = L.offset + L.size;
+            }
+            end = (end + 0xFFFF) & ~0xFFFFu;
+            if (end && end < map_len) map_len = end;
+        }
+    }
+    esp_err_t err = esp_partition_mmap(part, 0, map_len, ESP_PARTITION_MMAP_DATA, &map, &mh);
+    if (err != ESP_OK) { ESP_LOGE(TAG, "mmap of %" PRIu32 " KB failed: %s", map_len / 1024, esp_err_to_name(err)); return; }
     s_flash_pack = (pack_t){.map = map, .hdr = map, .loops = (const tdv_loop_t *)((const tdv_hdr_t *)map + 1)};
     use_pack(&s_flash_pack);
     if (memcmp(s_hdr->magic, "TDV1", 4) || s_hdr->w != LCD_W || s_hdr->tile != T || s_hdr->tiles_x != TX) {
-        ESP_LOGE(TAG, "bad TDV1 header (w %d tile %d tiles_x %d) - flash the 360 px .tdv at 0x310000, or put it on the SD as /lapinoo/avatar.tdv", s_hdr->w, s_hdr->tile, s_hdr->tiles_x);
+        ESP_LOGE(TAG, "bad TDV1 header (w %d tile %d tiles_x %d) - flash the .tdv at the avatar partition, or put it on the SD as /lapinoo/avatar.tdv", s_hdr->w, s_hdr->tile, s_hdr->tiles_x);
         return;
     }
     s_loops = (const tdv_loop_t *)(s_hdr + 1);
-    ESP_LOGI(TAG, "TDV1: %d loops, partition mapped (%" PRIu32 " KB)", s_hdr->nloops, part->size / 1024);
+    ESP_LOGI(TAG, "TDV1: %d loops, partition mapped (%" PRIu32 " KB)", s_hdr->nloops, map_len / 1024);
     int max_tiles = 0;
     for (int i = 0; i < s_hdr->nloops; i++) {
         const tdv_loop_t *L = &s_loops[i];
@@ -845,9 +1025,9 @@ void app_main(void)
     ESP_LOGI(TAG, "lcd init");
     lcd_init();
     ESP_LOGI(TAG, "lcd ok");
-    s_fb = heap_caps_aligned_alloc(64, FB_W * FB_W * 2, MALLOC_CAP_SPIRAM);
+    s_fb = heap_caps_aligned_alloc(64, FB_W * FB_H * 2, MALLOC_CAP_SPIRAM);
     assert(s_fb);
-    memset(s_fb, 0, FB_W * FB_W * 2);
+    memset(s_fb, 0, FB_W * FB_H * 2);
     max_tiles = TX * TX;   // room for any frame, including the game pack's key frame
     for (int i = 0; i < 2; i++) {
         s_in[i] = heap_caps_malloc(IN_CAP, MALLOC_CAP_SPIRAM);
@@ -906,7 +1086,7 @@ void app_main(void)
 
     bool entrance = s_extra_pack.f != NULL;
     if (entrance) {   // the entrance starts from black: show it, so the backlight goes on before it plays
-        memset(s_fb, 0, FB_W * FB_W * 2);
+        memset(s_fb, 0, FB_ANIM * 2);
         lcd_push(0, 0, LCD_W, LCD_H);
     } else {
         play(&s_loops[s_key], false);   // neutral pose, full screen
@@ -915,8 +1095,9 @@ void app_main(void)
         nvs_handle_t h;
         if (nvs_open("ui", NVS_READONLY, &h) == ESP_OK) { uint8_t b; if (nvs_get_u8(h, "bright", &b) == ESP_OK && b >= 25) s_bright = b; nvs_close(h); }
     }
+    bar_refresh(true);
     backlight(s_bright);            // backlight only once the first frame is on the panel
-    sd_bench(s_pack, part->size);   // log SD vs flash read speed (only when a card is mounted)
+    sd_bench(s_pack, map_len);   // log SD vs flash read speed (only when a card is mounted)
     net_start();
     xTaskCreatePinnedToCoreWithCaps(sfx_task, "sfx", 4096, NULL, 4, &s_sfx_task, 0, MALLOC_CAP_SPIRAM);
     esp_task_wdt_add(NULL);   // display loop must never block > 5 s: panic with a backtrace instead of freezing
@@ -939,6 +1120,28 @@ void app_main(void)
         } else if (!ui_get_tap(&tap, 0)) tap.x = -2;
         else if (g_ringing) { g_ring_ack = true; continue; }   // a tap stops a ringing alarm, no menu
         bool lamp = false;   // put to sleep by switching the lamp off: the dark room stays on screen
+#if defined(BOARD_06)
+        if (tap.x != -2 && !g_sleep && tap.y >= TOUCH_BAR_Y) {   // the button bar
+            int b = ui_bar_hit(tap.x, tap.y);
+            ESP_LOGI(TAG, "bar button %d", b);
+            if (b == 1) g_sleep = true;   // Dodo: the sleep below
+            else {
+                if (b == 0) ui_toggle_mute();
+                else if (b == 2) screen_set_brightness(screen_brightness() >= 100 ? 25 : 100);
+                else if (b == 3) {   // Wi-Fi: list, add, delete networks
+                    ui_hooks_t hk = {.bright_get = screen_brightness, .bright_set = screen_set_brightness,
+                                     .batt_pct = batt_pct, .batt_ma = batt_ma, .push = push_all};
+                    int r = ui_settings_at(s_fb, FB_W, &hk, UI_START_WIFI);
+                    while (ui_get_tap(&tap, 0)) {}
+                    if (r == UI_WIFI_NEW) net_portal_new();
+                    s_cur_cat = -2;
+                    play(&s_loops[s_key], false);   // back to the rabbit
+                }
+                bar_refresh(true);
+                continue;
+            }
+        }
+#endif
         if (tap.x != -2 && !g_sleep) {
             // a tap on the office picture: what was touched decides (the settings from the laptop, and from
             // anywhere in the other scenes)
@@ -975,6 +1178,7 @@ void app_main(void)
                     s_cur_cat = -2; play(&s_loops[s_key], false);
                 }
                 ESP_LOGI(TAG, "sleep (alarms set: %d)", tools_alarm_count());
+                bar_refresh(false);
                 while (ui_get_tap(&tap, 200)) {}   // drop the tap that chose Dodo
                 g_wake_req = false;
                 lcd_brightness(255 * 10 / 100);
@@ -993,6 +1197,7 @@ void app_main(void)
                 while (ui_get_tap(&tap, 0)) { if (g_ringing) g_ring_ack = true; }
                 g_sleep = false; g_wake_req = false;
                 ESP_LOGI(TAG, "wake");
+                bar_refresh(false);
                 net_wake();   // Wi-Fi joins the strongest access point while the rabbit wakes up
                 lcd_brightness(s_bright);
                 ui_set_level(ui_level(), false);
@@ -1164,6 +1369,7 @@ void app_main(void)
                          esp_timer_get_time() / 1000, (esp_timer_get_time() - audio_voice_out_us()) / 1000);
             last_c = c;
         }
+        bar_refresh(false);   // (the volume or the brightness may have been changed by voice, the Wi-Fi may have dropped)
         s_cur_cat = c;
         int li = s_cats->loop_of[c][turn % s_cats->nloop_of[c]];
         if (g_bravo || g_rate) {   // a quiz answer: its little sound starts with the animation

@@ -9,3 +9,5 @@ secrets/*
 *.tdv
 .DS_Store
 __pycache__/
+build06/
+build85/

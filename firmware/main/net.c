@@ -35,6 +35,12 @@ int batt_mv(void), batt_pct(void), batt_ma(void);   // main.c (BQ27220 gauge)
 #include "audio.h"
 #include "adpcm.h"
 #include "net.h"
+#include "board.h"
+#if defined(BOARD_06)
+#define FW_HELLO "3.5-06"
+#else
+#define FW_HELLO "3.5"
+#endif
 #include "tools.h"
 
 static const char *TAG = "net";
@@ -368,7 +374,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
         char hello[200];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 3.4\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"boot\":%u,\"rssi\":%d,\"presence\":1,\"converse\":1,\"asleep\":%d,\"open\":%d}",
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo " FW_HELLO "\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"boot\":%u,\"rssi\":%d,\"presence\":1,\"converse\":1,\"asleep\":%d,\"open\":%d}",
                          (unsigned)boot_id(), ap.rssi, s_asleep ? 1 : 0, s_session ? 1 : 0);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;

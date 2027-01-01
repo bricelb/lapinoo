@@ -11,6 +11,7 @@
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "codec_board.h"
+#include "board.h"
 #include "codec_init.h"
 #include "audio.h"
 #include "esp_timer.h"
@@ -314,7 +315,11 @@ void audio_start(void)
     s_ring = heap_caps_malloc(RING_SAMPLES * 2, MALLOC_CAP_SPIRAM);
     s_fx = heap_caps_malloc(FX_SAMPLES * 2, MALLOC_CAP_SPIRAM);
     s_ring_mx = xSemaphoreCreateMutex();
+#if defined(BOARD_06)
+    set_codec_board_type("S3_AMOLED_2_06");
+#else
     set_codec_board_type("S3_LCD_1_85B");
+#endif
     codec_init_cfg_t cfg = {
         .in_mode = CODEC_I2S_MODE_TDM,
         .out_mode = CODEC_I2S_MODE_TDM,

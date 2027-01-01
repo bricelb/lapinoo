@@ -27,3 +27,10 @@ typedef struct {
 } ui_hooks_t;
 enum { UI_DONE = 0, UI_SLEEP, UI_POWEROFF, UI_WIFI_NEW };
 int ui_settings(uint16_t *fb, int stride, const ui_hooks_t *h);
+enum { UI_START_MAIN = 0, UI_START_WIFI };
+int ui_settings_at(uint16_t *fb, int stride, const ui_hooks_t *h, int start);   // UI_START_WIFI: the Wi-Fi screen (list, new, delete)
+// the 06's button bar under the animation: 0 mute/unmute, 1 sleep/wake, 2 brightness max/low, 3 Wi-Fi
+typedef struct { bool asleep, bright_max, wifi_ok; } ui_bar_t;
+void ui_bar_draw(uint16_t *fb, int stride, const ui_bar_t *b);
+int ui_bar_hit(int x, int y);   // 0..3, or -1 outside the bar
+void ui_toggle_mute(void);
