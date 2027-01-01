@@ -1018,7 +1018,7 @@ static void power_off(void)
 // Left with the top button (and he listens), a tap, an alarm, or a message from the other character.
 // Once asked for, it is his resting state: a minute after a conversation he goes back to it, until he is
 // told otherwise (mode_montre actif=false) or put to sleep.
-static int s_watch_style = CLOCK_DIGITS;   // NVS ui/wstyle
+static int s_watch_style = CLOCK_HANDS;    // NVS ui/wstyle (hands unless the digits were chosen)
 static bool s_watch_home;                  // NVS ui/watch
 static uint16_t *s_clock_src, *s_clock_bg; // the picture behind the time (day or night) and its darkened copy
 static int s_clock_src_kind = -1, s_clock_bg_kind = -1;
@@ -1098,6 +1098,14 @@ static void watch_draw(const struct tm *lt, bool known)
 
 static void stories_told_add(int yday);
 
+// the middle of the picture: a long press there opens the watch face, a tap there switches its two faces
+static bool at_middle(int x, int y)
+{
+    x = x * 360 / ANIM_W - 180; y = y * 360 / ANIM_W - 180;   // in 360 px picture coordinates
+    return x * x + y * y < 80 * 80;
+}
+#define LONG_PRESS_MS 1000
+
 // returns when the watch face is left
 static void watch_mode(bool have_sleep)
 {
@@ -1119,7 +1127,13 @@ static void watch_mode(bool have_sleep)
     for (;;) {
         esp_task_wdt_reset();
         if (g_wake_req) break;                 // the top button, an alarm, the other character
-        if (ui_get_tap(&tap, 250)) break;      // a tap: back to Lapinou
+        if (ui_get_tap(&tap, 250)) {
+            if (!at_middle(tap.x, tap.y) || tap.y >= LCD_H) break;   // a tap elsewhere: back to Lapinou
+            s_watch_style = (s_watch_style + 1) % CLOCK_NSTYLES;      // in the middle: the other face
+            ESP_LOGI(TAG, "watch face: %s", s_watch_style == CLOCK_HANDS ? "hands" : "digits");
+            watch_save();
+            last_min = -3;   // redraw now (not a first drawing: the hour's story still plays)
+        }
         time_t now = time(NULL);
         struct tm lt;
         localtime_r(&now, &lt);
@@ -1127,10 +1141,10 @@ static void watch_mode(bool have_sleep)
         if (g_watch_style >= 0) { s_watch_style = g_watch_style; g_watch_style = -1; watch_save(); last_min = -2; }
         int cur = known ? lt.tm_min : -1;
         if (cur == last_min && known == known_was) continue;
-        bool first = last_min == -2;
+        bool first = last_min == -2, redraw = last_min == -3;
         last_min = cur; known_was = known;
         // daytime, once the face is up: a story on the hour, a surprise on the quarters (not on a low battery)
-        if (!first && known && !night && (batt_pct() < 0 || batt_pct() >= 15 || on_usb())) {
+        if (!first && !redraw && known && !night && (batt_pct() < 0 || batt_pct() >= 15 || on_usb())) {
             bool played = false;
             if (lt.tm_min == 0 && story_count() && !s_sfx_on) {
                 backlight(s_bright);
@@ -1372,6 +1386,12 @@ void app_main(void)
             }
         }
 #endif
+        if (tap.x >= 0 && !g_sleep && tap.ms >= LONG_PRESS_MS && tap.y < LCD_H && s_cats == &s_flash_cats &&
+            at_middle(tap.x, tap.y)) {   // a long press in the middle: the watch face (a tap there still touches him)
+            ESP_LOGI(TAG, "long press: watch mode");
+            watch_mode(have_sleep);
+            continue;
+        }
         if (tap.x != -2 && !g_sleep) {
             // a tap on the office picture: what was touched decides (the settings from the laptop, and from
             // anywhere in the other scenes)

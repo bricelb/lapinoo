@@ -357,7 +357,7 @@ static bool play(const tdv_loop_t *L, bool rect_mode)
 // the quarter hours (no card on this watch: no long stories); at night she sleeps at her desk and nothing
 // plays. Left with the top button (and she listens), a tap, an alarm or a message from the other character.
 // Once asked for, it is her resting state: a minute after a conversation she goes back to it.
-static int s_watch_style = CLOCK_DIGITS;   // NVS ui/wstyle
+static int s_watch_style = CLOCK_HANDS;    // NVS ui/wstyle (hands unless the digits were chosen)
 static bool s_watch_home;                  // NVS ui/watch
 static uint16_t *s_clock_src, *s_clock_bg;
 static int s_clock_src_kind = -1, s_clock_bg_kind = -1;
@@ -402,6 +402,14 @@ static void watch_picture(bool night, bool have_sleep)
     }
 }
 
+// the middle of the screen: a long press there opens the watch face, a tap there switches its two faces
+static bool at_middle(int x, int y)
+{
+    x -= LCD_W / 2; y -= LCD_H / 2;
+    return x * x + y * y < 100 * 100;
+}
+#define LONG_PRESS_MS 1000
+
 static void watch_mode(bool have_sleep)
 {
     if (g_watch_style >= 0) { s_watch_style = g_watch_style; g_watch_style = -1; }
@@ -423,7 +431,13 @@ static void watch_mode(bool have_sleep)
     for (;;) {
         esp_task_wdt_reset();
         if (g_wake_req) break;                 // the top button, an alarm, the other character
-        if (ui_get_tap(&tap, 250)) break;      // a tap: back to Yeeti
+        if (ui_get_tap(&tap, 250)) {
+            if (!at_middle(tap.x, tap.y)) break;                  // a tap elsewhere: back to Yeeti
+            s_watch_style = (s_watch_style + 1) % CLOCK_NSTYLES;  // in the middle: the other face
+            ESP_LOGI(TAG, "watch face: %s", s_watch_style == CLOCK_HANDS ? "hands" : "digits");
+            watch_save();
+            last_min = -3;   // redraw now (not a first drawing)
+        }
         time_t now = time(NULL);
         struct tm lt;
         localtime_r(&now, &lt);
@@ -431,9 +445,9 @@ static void watch_mode(bool have_sleep)
         if (g_watch_style >= 0) { s_watch_style = g_watch_style; g_watch_style = -1; watch_save(); last_min = -2; }
         int cur = known ? lt.tm_min : -1;
         if (cur == last_min && known == known_was) continue;
-        bool first = last_min == -2;
+        bool first = last_min == -2, redraw = last_min == -3;
         last_min = cur; known_was = known;
-        if (!first && known && !night && lt.tm_min % 15 == 0) {   // the quarters: she moves a little
+        if (!first && !redraw && known && !night && lt.tm_min % 15 == 0) {   // the quarters: she moves a little
             lcd_brightness(0xFF);
             s_cur_cat = -2;
             play(&s_loops[s_key], false);
@@ -557,6 +571,11 @@ void app_main(void)
             tap.x = tap.y = -1;
         } else if (!ui_get_tap(&tap, 0)) tap.x = -2;
         else if (g_ringing) { g_ring_ack = true; continue; }   // a tap stops a ringing alarm, no menu
+        else if (!g_sleep && tap.ms >= LONG_PRESS_MS && at_middle(tap.x, tap.y)) {   // a long press in the middle: the watch face
+            ESP_LOGI(TAG, "long press: watch mode");
+            watch_mode(have_sleep);
+            continue;
+        }
         if (tap.x != -2) {
             // volume screen: tap a level (or wait 6 s) to go back to the rabbit
             if (!g_sleep) {

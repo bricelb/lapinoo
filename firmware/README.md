@@ -76,14 +76,15 @@ python3 ../tools/make_font.py Fredoka-SemiBold.ttf 31 components/clockface/font_
 ## Mode montre
 
 « Affiche l'heure », « mode montre » : l'outil `mode_montre` de l'agent montre Lapinoo immobile avec l'heure, une fois
-sa phrase dite. Deux cadrans : grands chiffres avec la date, ou aiguilles (une carotte pour les heures, une oreille
-pour les minutes) ; `style` choisit, le choix est gardé en NVS.
+sa phrase dite. Un appui long (1 s) au milieu de l'image l'ouvre aussi. Deux cadrans : aiguilles (une carotte pour
+les heures, une oreille pour les minutes), par défaut, ou grands chiffres avec la date. Un toucher au milieu passe de
+l'un à l'autre, `style` aussi ; le choix est gardé en NVS.
 
 - Pour la batterie : un dessin par minute, écran à 40 % de sa luminosité (15 % la nuit), micro non traité, Wi-Fi
   coupé après le délai de grâce du sommeil. L'heure se décale de quelques pixels chaque minute (AMOLED).
 - De 8 h à 22 h : une petite histoire de la carte à chaque heure pile (elle compte dans les deux histoires du jour),
   une surprise à 15, 30 et 45. La nuit, il dort à son bureau et rien ne joue.
-- Le bouton du haut quitte le mode montre et ouvre la conversation ; un toucher le quitte simplement ; un réveil ou
+- Le bouton du haut quitte le mode montre et ouvre la conversation ; un toucher hors du milieu le quitte simplement ; un réveil ou
   un minuteur aussi. Une fois demandé, c'est son état de repos : il y revient une minute après une conversation,
   jusqu'à `mode_montre(actif=false)` ou une mise en sommeil.
 - L'heure : SNTP, et le fuseau que le relais envoie (message `clock`), celui de la ville de la personne.
