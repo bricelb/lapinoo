@@ -9,3 +9,6 @@ void net_session_close(void);
 void net_ring(void);   // alarm: wake and open a conversation
 void net_asleep(void);   // the display went to sleep: tell the relay, Wi-Fi off after a grace period
 void net_awake(void);    // woken: Wi-Fi back on if it was off
+#include <stdint.h>
+bool net_session_active(void);
+int64_t net_last_activity(void);   // last real speech (either side)

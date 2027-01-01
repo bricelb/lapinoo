@@ -10,7 +10,9 @@ Watch <-> relay protocol (WebSocket /ws):
                    (see AdpcmEncoder) both ways and sends one whole recorded sentence per message; otherwise
                    PCM16 little-endian, 20 ms (640 B) frames streamed both ways
   text frames    : JSON
-    relay -> watch {"type":"state","value":"listening"|"thinking"|"speaking"|"idle"|"sleeping"}
+    relay -> watch {"type":"clock","epoch":...,"zone":"Europe/Brussels","tz":"CET-1CEST,M3.5.0,M10.5.0/3"}
+                                                          # to a watch whose hello has "clock":1 (user's time zone)
+                   {"type":"state","value":"listening"|"thinking"|"speaking"|"idle"|"sleeping"}
                    {"type":"interrupt"}                 # flush playback buffer now
                    {"type":"audio_end"}                 # the answer's audio is complete: play it
                    {"type":"user_text","text":...} / {"type":"agent_text","text":...}
@@ -24,6 +26,7 @@ declared on the agent by avatar-fw/tools/agent_tools.py; the watch keeps timers 
 The watch decides what it shows; states from the relay are hints (speaking ends when its buffer drains).
 """
 import asyncio
+import fnmatch
 import collections
 import re
 import shlex
@@ -286,7 +289,7 @@ class Session:
         self.last_activity = time.monotonic()
         self.el_task = asyncio.create_task(self.downlink(self.el))
         asyncio.create_task(self.feed_silence(self.el))
-        if DUO.on:
+        if DUO.on and in_duo(self.persona):
             asyncio.create_task(DUO.context_for(self, self.el))
         if ctx is not None:
             el = self.el
@@ -421,12 +424,20 @@ class Session:
                         self.codec = "adpcm" if m.get("codec") == "adpcm" else "pcm"
                         await self.open_conversation()
                     self.boot, self.resume_check = boot, False
+                    if m.get("clock"):   # a watch with a watch mode: its time and the user's time zone
+                        async def _clock():
+                            try:
+                                await self.to_watch(await clock_msg())
+                            except Exception as e:   # noqa: BLE001
+                                log.warning("clock not sent: %r", e)
+                        asyncio.create_task(_clock())
                     if m.get("presence"):   # (again after a resume: the link is a new one)
                         self.presence = True
                         self.converse = bool(m.get("converse"))   # the relay can open its microphone for an answer
                         self.asleep = bool(m.get("asleep")) and not m.get("open")   # pressed: awake, whatever it said
                         self.asleep_at = time.monotonic() if self.asleep else 0.0
-                        DUO.arrived(self)
+                        if in_duo(self.persona):
+                            DUO.arrived(self)
                         if m.get("open") and self.el is None:   # pressed before the link was up, or a conversation lost
                             await self.on_presence("open", m)
                     await self.push_pending()
@@ -723,13 +734,14 @@ class Session:
             by_duo = self.duo_open and time.monotonic() - self.duo_open < 15   # opened by the duo for his answer
             if by_duo:
                 self.duo_open = 0.0
-            else:
+            elif in_duo(self.persona):
                 await DUO.user_turn(self)
-            await DUO.one_at_a_time(self)
+            if in_duo(self.persona):
+                await DUO.one_at_a_time(self)
             self.sleeping = self.asleep = False
             self.muted = False
             # a scene waits for his answer: no greeting, the agent listens and hands it on
-            await self.open_conversation(first_message="" if by_duo or DUO.awaiting() else None)
+            await self.open_conversation(first_message="" if by_duo or (DUO.awaiting() and in_duo(self.persona)) else None)
         elif t == "close":
             self.bye = True
             await self.close_conversation("closed on the watch")
@@ -737,12 +749,13 @@ class Session:
             self.asleep, self.asleep_at = True, time.monotonic()
             self.awake_ev.clear()
             await self.close_conversation("watch asleep")
-            DUO.fell_asleep(self)
+            if in_duo(self.persona):
+                DUO.fell_asleep(self)
         elif t == "awake":
             was = self.asleep
             self.asleep = False
             self.awake_ev.set()
-            if was:
+            if was and in_duo(self.persona):
                 DUO.woke_up(self)
         elif t == "played":
             self.played_n += 1
@@ -1603,6 +1616,8 @@ async def run_server_tool(name, params, sess=None):
             return str(e) or type(e).__name__, True
     if name == "zoetrope":
         return await zoetrope_tool(p)
+    if name == "fuseau":
+        return await zone_tool(p, sess)
     if name in DUO_TOOLS:
         return await DUO.tool(name, p, sess)
     if name == "web_search":
@@ -1614,7 +1629,7 @@ async def run_server_tool(name, params, sess=None):
 
 
 DUO_TOOLS = {"duo", "message_pour"}
-SERVER_TOOLS = DUO_TOOLS | {"zoetrope", "web_search", "get_news", "mes_capacites", "memoriser", "oublier", "souvenirs", "changer_utilisateur", "langue"} | MAIL_TOOLS | DAV_TOOLS
+SERVER_TOOLS = DUO_TOOLS | {"zoetrope", "fuseau", "web_search", "get_news", "mes_capacites", "memoriser", "oublier", "souvenirs", "changer_utilisateur", "langue"} | MAIL_TOOLS | DAV_TOOLS
 
 
 async def health(_request):
@@ -1752,7 +1767,14 @@ PERSONAS = {
               "head": "Et avec ma bibliothèque dans la tête", "name": "Yeeti", "fem": True, "anims": False,
               "traits": "une petite créature en peluche aux lunettes rondes, posée, très cultivée, tendre et pince-sans-rire"},
 }
+# a second Lapinou watch (the AMOLED 2.06 next to the 1.85B): the same character and agent, its own link and
+# greetings, but never in the duo (that stays the 1.85B's); chosen by PERSONA_BY_FW, e.g. "lapinoo *-06=lapinou2"
+PERSONAS["lapinou2"] = dict(PERSONAS["lapinou"], duo=False)
 DEFAULT_PERSONA = env("DEFAULT_PERSONA", "lapinou")
+
+
+def in_duo(persona):
+    return PERSONAS.get(persona, {}).get("duo", True)
 
 
 def persona_for(name, fw):
@@ -1760,9 +1782,10 @@ def persona_for(name, fw):
     name = name.strip().lower()
     if name in PERSONAS:
         return name
-    for rule in env("PERSONA_BY_FW", "").split(","):
+    for rule in env("PERSONA_BY_FW", "").split(",") + ["lapinoo*-06=lapinou2"]:   # (the 2.06: a second Lapinou)
         prefix, _, who = rule.partition("=")
-        if prefix.strip() and fw.lower().startswith(prefix.strip().lower()) and who.strip().lower() in PERSONAS:
+        pat = prefix.strip().lower()   # a prefix of the firmware's name, or a pattern with * (fnmatch)
+        if pat and (fnmatch.fnmatch(fw.lower(), pat) if "*" in pat else fw.lower().startswith(pat)) and who.strip().lower() in PERSONAS:
             return who.strip().lower()
     return DEFAULT_PERSONA
 
@@ -1938,6 +1961,92 @@ def memory_tool(name, p):
 
 
 MEMORY_TOOLS = {"memoriser", "oublier", "souvenirs", "changer_utilisateur", "langue"}
+
+
+# ---------------------------------------------------------------- clock for the watches (watch mode)
+# The watch keeps its own clock (SNTP), but its time zone comes from here: the current user's city. The profile
+# key "fuseau" (an IANA zone, e.g. "America/Montreal") wins; else the city in the profile key "ville" is looked up
+# once with the Open-Meteo geocoder (no key); else TIMEZONE from the environment. The watch gets the zone as a
+# POSIX rule (the last line of the zone's TZif file), which its C library understands, plus the time itself.
+_ZONE_OF_CITY = {}
+
+
+def _tzif(zone):
+    import zoneinfo
+    if not re.fullmatch(r"[A-Za-z0-9_+\-]+(/[A-Za-z0-9_+\-]+)*", zone or ""):
+        return None
+    for d in zoneinfo.TZPATH:
+        try:
+            with open(os.path.join(d, zone), "rb") as f:
+                return f.read()
+        except OSError:
+            pass
+    try:
+        from importlib import resources
+        return resources.files("tzdata.zoneinfo").joinpath(*zone.split("/")).read_bytes()
+    except Exception:   # noqa: BLE001 - no such zone, or no tzdata package
+        return None
+
+
+def posix_tz(zone):
+    """'Europe/Brussels' -> 'CET-1CEST,M3.5.0,M10.5.0/3' (None if the zone is unknown)"""
+    d = _tzif(zone)
+    if not d or not d.startswith(b"TZif"):
+        return None
+    lines = d.rstrip(b"\n").rsplit(b"\n", 1)
+    rule = lines[-1].decode("ascii", "ignore").strip() if len(lines) == 2 else ""
+    return rule or None
+
+
+async def zone_of_city(city):
+    city = (city or "").strip()
+    if not city:
+        return None
+    key = city.lower()
+    if key not in _ZONE_OF_CITY:
+        try:
+            async with _session().get("https://geocoding-api.open-meteo.com/v1/search",
+                                      params={"name": city, "count": 1, "language": "fr", "format": "json"}) as r:
+                res = (await r.json(content_type=None)).get("results") or []
+            _ZONE_OF_CITY[key] = res[0].get("timezone") if res else None
+            log.info("time zone of %s: %s", city, _ZONE_OF_CITY[key])
+        except Exception as e:   # noqa: BLE001 - offline: try again next time
+            log.warning("time zone of %s not found: %r", city, e)
+            return None
+    return _ZONE_OF_CITY[key]
+
+
+async def user_zone():
+    prof = _profile()[1]
+    for z in (str(prof.get("fuseau") or ""), await zone_of_city(str(prof.get("ville") or "")), env("TIMEZONE", "Europe/Brussels")):
+        if z and posix_tz(z):
+            return z
+    return None
+
+
+async def clock_msg():
+    z = await user_zone()
+    return {"type": "clock", "epoch": int(time.time()), "zone": z or "", "tz": posix_tz(z) if z else ""}
+
+
+async def zone_tool(p, sess=None):
+    """the agent's fuseau tool: remember the user's city (and its zone), then set the watch's clock"""
+    city, zone = str(p.get("ville") or "").strip()[:60], str(p.get("fuseau") or "").strip()
+    if not zone and city:
+        zone = await zone_of_city(city) or ""
+    if not zone or not posix_tz(zone):
+        return f"fuseau introuvable pour « {city or zone} » : demande la ville et le pays", True
+    who, prof = _profile()
+    if city:
+        prof["ville"] = city
+    prof["fuseau"] = zone
+    _mem_save()
+    log.info("memory: %s.fuseau = %s (%s)", who, zone, city)
+    if sess is not None and not sess.dev.closed:
+        await sess.to_watch(await clock_msg())
+    import datetime
+    now = datetime.datetime.now(_ZI(zone)).strftime("%H:%M")
+    return f"fuseau de {who} : {zone}{f' ({city})' if city else ''}, il y est {now} ; la montre est à l'heure", False
 
 
 async def start_context(tier, gap):
@@ -2157,10 +2266,10 @@ class DuoManager:
     def other(self, persona, wanted=""):
         """the character a message or a duo goes to: the one named, else the other one known"""
         w = _norm(str(wanted or "")).strip()
-        for k in PERSONAS:
+        for k in [k for k in PERSONAS if in_duo(k)]:
             if k != persona and w and (w in k or w in _norm(self.name(k))):
                 return k
-        others = [k for k in PERSONAS if k != persona]
+        others = [k for k in PERSONAS if k != persona and in_duo(k)]
         live = [k for k in others if k in self.present]
         return (live or others or [None])[0]
 
@@ -2800,6 +2909,8 @@ class DuoManager:
     async def tool(self, name, p, sess):
         self.user_seen()
         me = getattr(sess, "persona", None) or DEFAULT_PERSONA
+        if not in_duo(me):
+            return "Sur cette montre-ci, il n'y a pas de duo : Yeeti ne peut pas t'entendre d'ici.", True
         you = self.other(me, p.get("pour") or p.get("avec") or "")
         if you is None:
             return "Il n'y a pas d'autre personnage : tu es seul.", True

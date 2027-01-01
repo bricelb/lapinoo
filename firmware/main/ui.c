@@ -74,16 +74,18 @@ static void touch_task(void *arg)
 {
     bool down = false;
     int lx = 0, ly = 0;
+    int64_t t0 = 0;
     for (;;) {
         int x, y;
         bool t = tp_read(&x, &y);
         if (t) { lx = x; ly = y; }
         if (t) s_last_touch = esp_timer_get_time();
         if (down && !t) {   // released: one tap at the last position
-            ui_tap_t tap = {lx, ly};
+            ui_tap_t tap = {lx, ly, (int)((esp_timer_get_time() - t0) / 1000)};
             xQueueSend(s_taps, &tap, 0);
-            ESP_LOGI(TAG, "tap at %d,%d", lx, ly);
+            ESP_LOGI(TAG, "tap at %d,%d (%d ms)", lx, ly, tap.ms);
         }
+        if (t && !down) t0 = esp_timer_get_time();
         down = t;
         vTaskDelay(pdMS_TO_TICKS(25));
     }
@@ -372,7 +374,7 @@ static void icon(uint16_t *fb, int stride, int id, int cx, int cy)
         }
 }
 
-#define FW_VERSION "3.5 beta"
+#define FW_VERSION "3.6 beta"
 #define BTN_R 34
 typedef struct { int cx, cy, r, id; } btn_t;
 static btn_t s_btn[6];

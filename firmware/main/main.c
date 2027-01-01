@@ -44,6 +44,7 @@
 #include "nvs_flash.h"
 #include "motion.h"
 #include "story.h"
+#include "clockface.h"
 
 #if defined(BOARD_06)
 // Battery: AXP2101 power chip at 0x34 on the shared I2C bus (opened by the codec init). It gives the battery
@@ -959,16 +960,19 @@ static void bar_refresh(bool force) { (void)force; }
 #endif
 
 // ---------------------------------------------------------------- little stories (story.c)
+static bool s_story_tapped;    // the last story was ended by a tap (the watch face leaves on it too)
 static bool story_stop(void)   // a tap, a conversation or sleep ends the story
 {
     ui_tap_t t;
-    return ui_get_tap(&t, 0) || net_session_active() || g_sleep || g_ringing;
+    if (ui_get_tap(&t, 0)) { s_story_tapped = true; return true; }
+    return net_session_active() || g_sleep || g_ringing;
 }
 
 static bool play_story(void)
 {
     if (s_sfx_on || !story_count()) return false;
     story_io_t io = {.fb = s_fb, .stride = FB_W, .size = LCD_W, .push = lcd_push, .stop = story_stop};
+    s_story_tapped = false;
     bool ok = story_play(&io, -1);
     if (ok) {
         s_cur_cat = -2;
@@ -992,6 +996,8 @@ static void story_day_save(int yday, int n)
     if (nvs_open("ui", NVS_READWRITE, &h) == ESP_OK) { nvs_set_u16(h, "st_day", yday); nvs_set_u8(h, "st_n", n); nvs_commit(h); nvs_close(h); }
 }
 
+static void stories_told_add(int yday) { story_day_save(yday, story_day_load(yday) + 1); }
+
 // "Power Off": screen, sound and Wi-Fi off, deep sleep until the top button is pressed (then a fresh start)
 static void power_off(void)
 {
@@ -1005,6 +1011,184 @@ static void power_off(void)
     vTaskDelay(pdMS_TO_TICKS(300));
     esp_sleep_enable_ext0_wakeup(GPIO_NUM_0, 0);
     esp_deep_sleep_start();
+}
+
+// ---------------------------------------------------------------- watch mode
+// Lapinoo still, with the time over him (clockface.c), redrawn once a minute to spare the battery: no
+// animation, Wi-Fi off once the grace after the conversation is over, the microphone not processed, the
+// screen dimmer. In the daytime (8:00-22:00) a little story on the hour and a little surprise at a quarter
+// past, half past and a quarter to; at night he sleeps at his desk (a darker picture) and nothing plays.
+// Left with the top button (and he listens), a tap, an alarm, or a message from the other character.
+// Once asked for, it is his resting state: a minute after a conversation he goes back to it, until he is
+// told otherwise (mode_montre actif=false) or put to sleep.
+static int s_watch_style = CLOCK_HANDS;    // NVS ui/wstyle (hands unless the digits were chosen)
+static bool s_watch_home;                  // NVS ui/watch
+static uint16_t *s_clock_src, *s_clock_bg; // the picture behind the time (day or night) and its darkened copy
+static int s_clock_src_kind = -1, s_clock_bg_kind = -1;
+
+static void watch_save(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("ui", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "watch", s_watch_home); nvs_set_u8(h, "wstyle", s_watch_style); nvs_commit(h); nvs_close(h);
+    }
+}
+
+static void watch_load(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("ui", NVS_READONLY, &h) != ESP_OK) return;
+    uint8_t v;
+    if (nvs_get_u8(h, "watch", &v) == ESP_OK) s_watch_home = v;
+    if (nvs_get_u8(h, "wstyle", &v) == ESP_OK && v < CLOCK_NSTYLES) s_watch_style = v;
+    nvs_close(h);
+}
+
+static bool night_time(const struct tm *lt) { return lt->tm_year > 124 && (lt->tm_hour >= 22 || lt->tm_hour < 8); }
+
+// dimmer than in use: 40 % of his brightness by day, 15 % at night (AMOLED: fewer lit pixels, less wear)
+static uint8_t watch_brightness(bool night)
+{
+    int v = s_bright * (night ? 15 : 40) / 100;
+    return v < 14 ? 14 : v;
+}
+
+// the picture behind the time: his office pose by day, asleep at his desk at night (the end of "endort",
+// which also plays once when night falls on the watch face)
+static void watch_picture(bool night, bool have_sleep)
+{
+    int kind = night && have_sleep ? 1 : 0;
+    if (kind != s_clock_src_kind) {
+        s_cur_cat = -2;
+        if (s_cats != &s_flash_cats) { use_pack(&s_flash_pack); s_cats = &s_flash_cats; s_key = s_cats->key; }
+        if (kind) { play(&s_loops[s_key], false); play(&s_loops[s_endort], true); }   // night falls: he falls asleep
+        else if (s_clock_src_kind == 1 && have_sleep) play(&s_loops[s_reveil], true);  // morning: he wakes up
+        else play(&s_loops[s_key], false);
+        for (int y = 0; y < LCD_H; y++) memcpy(s_clock_src + y * FB_W, s_fb + y * FB_W, LCD_W * 2);
+        s_clock_src_kind = kind;
+        s_clock_bg_kind = -1;
+    }
+    int bk = kind * CLOCK_NSTYLES + s_watch_style;
+    if (bk != s_clock_bg_kind) {
+        // AMOLED: a darker picture draws less; the LCD's backlight does the dimming
+#if defined(BOARD_06)
+        int dim = s_watch_style == CLOCK_HANDS ? 55 : 75;
+#else
+        int dim = s_watch_style == CLOCK_HANDS ? 65 : 90;
+#endif
+        clock_make_bg(s_clock_bg, s_clock_src, FB_W, LCD_W, s_watch_style, kind ? dim * 80 / 100 : dim);
+        s_clock_bg_kind = bk;
+    }
+}
+
+static void watch_draw(const struct tm *lt, bool known)
+{
+    // a few pixels of drift every minute, so no edge of the time stays lit on the same pixels for ever
+    int m = known ? lt->tm_hour * 60 + lt->tm_min : 0;
+    int sx = m % 5 - 2, sy = (m / 5) % 5 - 2;
+    struct tm t = *lt;
+    if (!known) { t.tm_hour = 0; t.tm_min = 0; }
+#if defined(BOARD_06)
+    clock_draw(s_fb, FB_W, LCD_W, s_clock_bg, &t, s_watch_style, net_lang_en(), sx, sy, s_watch_style == CLOCK_HANDS && known);
+    if (known) clock_strip(s_fb, FB_W, LCD_W, BAR_Y, SCREEN_H, &t, net_lang_en(), batt_pct(), pmu_chg() == 1);
+    else for (int y = BAR_Y; y < SCREEN_H; y++) memset(s_fb + y * FB_W, 0, LCD_W * 2);
+    lcd_push(0, 0, LCD_W, SCREEN_H);
+#else
+    clock_draw(s_fb, FB_W, LCD_W, s_clock_bg, &t, s_watch_style, net_lang_en(), sx, sy, known);
+    lcd_push(0, 0, LCD_W, LCD_H);
+#endif
+}
+
+static void stories_told_add(int yday);
+
+// the middle of the picture: a long press there opens the watch face, a tap there switches its two faces
+static bool at_middle(int x, int y)
+{
+    x = x * 360 / ANIM_W - 180; y = y * 360 / ANIM_W - 180;   // in 360 px picture coordinates
+    return x * x + y * y < 80 * 80;
+}
+#define LONG_PRESS_MS 1000
+
+// returns when the watch face is left
+static void watch_mode(bool have_sleep)
+{
+    if (g_watch_style >= 0) { s_watch_style = g_watch_style; g_watch_style = -1; }
+    if (!s_clock_src) s_clock_src = heap_caps_aligned_alloc(64, FB_W * LCD_H * 2, MALLOC_CAP_SPIRAM);
+    if (!s_clock_bg) s_clock_bg = heap_caps_aligned_alloc(64, FB_W * LCD_H * 2, MALLOC_CAP_SPIRAM);
+    if (!s_clock_src || !s_clock_bg) { ESP_LOGE(TAG, "watch mode: no memory"); return; }
+    s_watch_home = true;
+    watch_save();
+    ESP_LOGI(TAG, "watch mode (%s)", s_watch_style == CLOCK_HANDS ? "hands" : "digits");
+    net_sleep();             // conversation closed; the Wi-Fi goes off after its grace (a message can still come)
+    g_wake_req = false;
+    g_watch = true;
+    audio_aec_pause(true);   // nobody to listen to: the core rests
+    ui_tap_t tap;
+    while (ui_get_tap(&tap, 0)) {}
+    int last_min = -2;
+    bool known_was = false;
+    for (;;) {
+        esp_task_wdt_reset();
+        if (g_wake_req) break;                 // the top button, an alarm, the other character
+        if (ui_get_tap(&tap, 250)) {
+            if (!at_middle(tap.x, tap.y) || tap.y >= LCD_H) break;   // a tap elsewhere: back to Lapinou
+            s_watch_style = (s_watch_style + 1) % CLOCK_NSTYLES;      // in the middle: the other face
+            ESP_LOGI(TAG, "watch face: %s", s_watch_style == CLOCK_HANDS ? "hands" : "digits");
+            watch_save();
+            last_min = -3;   // redraw now (not a first drawing: the hour's story still plays)
+        }
+        time_t now = time(NULL);
+        struct tm lt;
+        localtime_r(&now, &lt);
+        bool known = lt.tm_year > 124, night = night_time(&lt);
+        if (g_watch_style >= 0) { s_watch_style = g_watch_style; g_watch_style = -1; watch_save(); last_min = -2; }
+        int cur = known ? lt.tm_min : -1;
+        if (cur == last_min && known == known_was) continue;
+        bool first = last_min == -2, redraw = last_min == -3;
+        last_min = cur; known_was = known;
+        // daytime, once the face is up: a story on the hour, a surprise on the quarters (not on a low battery)
+        if (!first && !redraw && known && !night && (batt_pct() < 0 || batt_pct() >= 15 || on_usb())) {
+            bool played = false;
+            s_story_tapped = false;
+            if (lt.tm_min == 0 && story_count() && !s_sfx_on) {
+                backlight(s_bright);
+                stories_told_add(lt.tm_yday);   // counts in the day's stories: the two a day outside watch mode stay two
+                played = play_story();
+                audio_aec_pause(true);
+            } else if (lt.tm_min % 15 == 0 && s_extra_pack.f) {
+                backlight(s_bright);
+                s_cur_cat = -2;
+                play(&s_loops[s_key], false);
+                played = play_extra(false);
+            }
+            if (s_story_tapped || (played && (g_wake_req || ui_tap_pending()))) break;   // touched: back to Lapinou
+            if (played) {   // a story takes minutes: the face shows the time it is now
+                now = time(NULL);
+                localtime_r(&now, &lt);
+                last_min = lt.tm_min;
+                night = night_time(&lt);
+            }
+        }
+        if (s_clock_src_kind != (night && have_sleep ? 1 : 0)) backlight(s_bright);   // he falls asleep, or wakes up
+        watch_picture(night, have_sleep);
+        watch_draw(&lt, known);
+        backlight(watch_brightness(night));
+        if (first) ESP_LOGI(TAG, "watch face up (%s, %s)", known ? "clock set" : "clock not set yet", night ? "night" : "day");
+    }
+    g_watch = false;
+    audio_aec_pause(false);
+    heap_caps_free(s_clock_src); heap_caps_free(s_clock_bg);   // the face's two pictures: memory back for the rest
+    s_clock_src = s_clock_bg = NULL;
+    s_clock_src_kind = s_clock_bg_kind = -1;
+    while (ui_get_tap(&tap, 0)) {}
+    ESP_LOGI(TAG, "watch mode left (%s)", net_session_active() ? "button: talking" : g_ringing ? "alarm" : "tap");
+    backlight(s_bright);
+    s_cur_cat = -2;
+    if (s_cats != &s_flash_cats) { use_pack(&s_flash_pack); s_cats = &s_flash_cats; s_key = s_cats->key; }
+    play(&s_loops[s_key], false);   // back to the rabbit
+    bar_refresh(true);
+    g_wake_req = false;
+    net_wake();                     // Wi-Fi back (a conversation opens with it when the button was pressed)
 }
 
 static void open_sd_pack(const char *path, const char *what, pack_t *pk, cats_t *c, const char *const names[NCAT][2])
@@ -1109,6 +1293,7 @@ void app_main(void)
     map_cats(&s_flash_cats, flash_names);
     s_cats = &s_flash_cats;
     if (s_key < 0 || find_loop("attente") < 0) { ESP_LOGE(TAG, "pack lacks neutre/attente loops"); return; }
+    watch_load();
     // scenes on the card, played from there without copying them into flash
     static const char *const game_names[NCAT][2] = {{"attente", "suspense"}, {"ecoute", NULL}, {"reflexion", NULL},
                                                     {"parole1", "parole2"}, {"reflexion", NULL}, {"reflexion", NULL}};
@@ -1155,6 +1340,25 @@ void app_main(void)
         int64_t now = esp_timer_get_time(), act = net_last_activity();
         if (ui_last_touch_us() > act) act = ui_last_touch_us();
         if (motion_last_move_us() > act) act = motion_last_move_us();
+        {   // watch mode: asked by voice (once his sentence has been spoken), or his resting state again a minute
+            // after a conversation or a touch (not after a movement: on the wrist he would never go back)
+            static int64_t asked, quiet;
+            if (g_watch_home >= 0) { s_watch_home = g_watch_home; g_watch_home = -1; watch_save(); }
+            int64_t talk = net_last_activity() > ui_last_touch_us() ? net_last_activity() : ui_last_touch_us();
+            if (audio_play_buffered_ms() > 0 || audio_speech_held() || audio_answer_open() || s_sfx_on) quiet = now;
+            if (!g_watch_req) asked = 0;
+            else if (!asked) asked = now;
+            bool go = g_watch_req && !g_ringing && (audio_answer_played() || now - asked > 6000000) && now - quiet > 1200000;
+            if (!go && s_watch_home && !g_watch_req && !g_sleep && !g_sleep_req && !g_ringing && !net_session_active() &&
+                !net_duo_busy() && !net_portal_active() && !g_game && !g_story && s_cats == &s_flash_cats &&
+                now - talk > 60000000 && now - quiet > 60000000)
+                go = true;
+            if (go) {
+                g_watch_req = false;
+                watch_mode(have_sleep);
+                continue;
+            }
+        }
         if (g_sleep_req && audio_play_buffered_ms() == 0) {   // asked by voice: sleep once the goodbye has played
             vTaskDelay(pdMS_TO_TICKS(1500));
             g_sleep_req = false;
@@ -1189,6 +1393,12 @@ void app_main(void)
             }
         }
 #endif
+        if (tap.x >= 0 && !g_sleep && tap.ms >= LONG_PRESS_MS && tap.y < LCD_H && s_cats == &s_flash_cats &&
+            at_middle(tap.x, tap.y)) {   // a long press in the middle: the watch face (a tap there still touches him)
+            ESP_LOGI(TAG, "long press: watch mode");
+            watch_mode(have_sleep);
+            continue;
+        }
         if (tap.x != -2 && !g_sleep) {
             // a tap on the office picture: what was touched decides (the settings from the laptop, and from
             // anywhere in the other scenes)
@@ -1224,6 +1434,7 @@ void app_main(void)
                 // falls asleep, breathes a few seconds, then holds the sleeping pose (no redraw) until woken
                 // by a shake, the top button, a tap or an alarm
                 net_sleep();
+                if (s_watch_home) { s_watch_home = false; watch_save(); }   // put to sleep: the watch face is no longer home
                 if (s_cats != &s_flash_cats) {   // the sleep loops are in the office scene
                     use_pack(&s_flash_pack); s_cats = &s_flash_cats; s_key = s_cats->key;
                     s_cur_cat = -2; play(&s_loops[s_key], false);
@@ -1403,6 +1614,7 @@ void app_main(void)
                     slot_min[1] = 15 * 60 + esp_random() % 360;
                 }
                 int m = lt.tm_hour * 60 + lt.tm_min;
+                told = story_day_load(day);   // (the watch face's stories count too)
                 if (told < 2 && m >= slot_min[told] && m < 21 * 60 + 30 && c == CAT_IDLE && s_cats == &s_flash_cats &&
                     !net_session_active() && !net_duo_busy() && !g_sleep && !g_game && !g_story && !g_ringing && !s_sfx_on &&
                     audio_play_buffered_ms() == 0) {

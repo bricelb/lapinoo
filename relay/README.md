@@ -111,6 +111,10 @@ Le chemin est celui de la montre (jeton, relais, agent). Le micro est coupé pen
   qui l'a réveillé ; si c'est `OWNER_NAME`, il reçoit le prochain rendez-vous et le dernier email pour en parler.
   `VARIED_GREETING=0` garde la phrase fixe de l'agent.
 - L'agent doit autoriser le remplacement de la première phrase et de la langue (`agent_tools.py` l'active).
+- Heure des montres : à une montre dont le hello contient `"clock":1`, le relais envoie
+  `{"type":"clock","epoch":…,"zone":"Europe/Paris","tz":"CET-1CEST,M3.5.0,M10.5.0/3"}`. Le fuseau est celui de la
+  personne qui parle : sa clé `fuseau`, sinon sa `ville` cherchée une fois dans le géocodeur Open-Meteo (sans clé),
+  sinon `TIMEZONE`. L'outil `fuseau(ville)` de l'agent le règle et remet la montre à l'heure.
 
 ## Cadres Zoetrope (optionnel)
 

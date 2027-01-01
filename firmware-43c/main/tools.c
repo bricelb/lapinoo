@@ -39,6 +39,10 @@ bool tools_sleep_ready(void)
 char g_ring_text[160];        // what the agent should announce when an alarm rings
 volatile bool g_ring_pending;
 volatile bool g_ringing, g_ring_ack;
+volatile bool g_watch, g_watch_req;
+volatile int g_watch_style = -1, g_watch_home = -1;
+volatile int64_t g_watch_req_t;
+static char s_zone[40] = "Europe/Brussels";   // the user's time zone (relay's clock message), for get_time
 
 static bool clock_ok(void) { return time(NULL) > 1700000000; }
 
@@ -100,6 +104,17 @@ bool tools_run(const char *name, cJSON *p, char *res, size_t n)
         snprintf(res, n, "volume réglé sur %s", lv);
         return true;
     }
+    if (!strcmp(name, "mode_montre")) {
+        cJSON *a = cJSON_GetObjectItem(p, "actif");
+        bool on = !a || cJSON_IsTrue(a) || (cJSON_IsString(a) && (!strcasecmp(a->valuestring, "true") || !strcasecmp(a->valuestring, "oui")));
+        const char *st = str_param(p, "style");
+        if (st) g_watch_style = !strcasecmp(st, "aiguilles") || !strcasecmp(st, "hands") ? 1 : 0;
+        if (!on) { g_watch_home = 0; snprintf(res, n, "la montre reste en mode normal (elle ne revient plus d'elle-même à l'heure)"); return true; }
+        g_watch_req_t = esp_timer_get_time();
+        g_watch_req = true;   // the display loop switches once this reply has been spoken
+        snprintf(res, n, "la montre affiche l'heure dès que tu as fini de parler : dis une phrase très courte");
+        return true;
+    }
     if (!strcmp(name, "go_to_sleep")) {
         s_sleep_req_t = esp_timer_get_time();
         g_sleep_req = true;   // the main loop waits for the goodbye to finish playing, then sleeps (tools_sleep_ready)
@@ -112,7 +127,7 @@ bool tools_run(const char *name, cJSON *p, char *res, size_t n)
         struct tm a;
         localtime_r(&t, &a);
         static const char *J[] = {"dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi"};
-        snprintf(res, n, "%s %02d/%02d/%04d %02d:%02d (heure de Bruxelles)", J[a.tm_wday], a.tm_mday, a.tm_mon + 1, a.tm_year + 1900, a.tm_hour, a.tm_min);
+        snprintf(res, n, "%s %02d/%02d/%04d %02d:%02d (fuseau %s)", J[a.tm_wday], a.tm_mday, a.tm_mon + 1, a.tm_year + 1900, a.tm_hour, a.tm_min, s_zone);
         return true;
     }
     if (!strcmp(name, "set_timer")) {
@@ -174,7 +189,7 @@ static void ring(const alarm_t *a)
     if (a->label[0]) strlcat(g_ring_text, " »", sizeof(g_ring_text));
     g_ring_ack = false;
     g_ringing = true;
-    g_wake_req = g_sleep;   // the display loop plays the wake-up animation
+    g_wake_req = g_sleep || g_watch;   // the display loop plays the wake-up animation (or leaves the watch face)
     int64_t t_end = esp_timer_get_time() + 60000000LL;
     while (!g_ring_ack && esp_timer_get_time() < t_end) {
         audio_melody();
@@ -206,11 +221,38 @@ static void sched_task(void *arg)
     }
 }
 
+// the relay's clock: its time (when ours is off by more than 2 s) and the user's time zone, kept for the next start
+void tools_set_clock(int64_t epoch, const char *tz, const char *zone)
+{
+    if (epoch > 1700000000 && llabs(epoch - (int64_t)time(NULL)) > 2) {
+        struct timeval tv = {.tv_sec = (time_t)epoch};
+        settimeofday(&tv, NULL);
+        ESP_LOGI(TAG, "clock set by the relay");
+    }
+    if (!tz || !tz[0] || strlen(tz) > 60) return;
+    const char *cur = getenv("TZ");
+    if (cur && !strcmp(cur, tz)) return;
+    setenv("TZ", tz, 1);
+    tzset();
+    if (zone && zone[0]) strlcpy(s_zone, zone, sizeof(s_zone));
+    ESP_LOGI(TAG, "time zone %s (%s)", s_zone, tz);
+    nvs_handle_t h;
+    if (nvs_open("ui", NVS_READWRITE, &h) == ESP_OK) { nvs_set_str(h, "tz", tz); nvs_set_str(h, "zone", s_zone); nvs_commit(h); nvs_close(h); }
+}
+
 void tools_init(void)
 {
-    setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
-    tzset();
+    char tz[64] = "CET-1CEST,M3.5.0,M10.5.0/3";   // Brussels until the relay says otherwise
     nvs_handle_t h;
+    if (nvs_open("ui", NVS_READONLY, &h) == ESP_OK) {
+        size_t l = sizeof(tz);
+        if (nvs_get_str(h, "tz", tz, &l) != ESP_OK) strcpy(tz, "CET-1CEST,M3.5.0,M10.5.0/3");
+        l = sizeof(s_zone);
+        if (nvs_get_str(h, "zone", s_zone, &l) != ESP_OK) strcpy(s_zone, "Europe/Brussels");
+        nvs_close(h);
+    }
+    setenv("TZ", tz, 1);
+    tzset();
     if (nvs_open("ui", NVS_READONLY, &h) == ESP_OK) {
         size_t sz = sizeof(s_al);
         if (nvs_get_blob(h, "alarms", s_al, &sz) == ESP_OK) s_nal = sz / sizeof(alarm_t);

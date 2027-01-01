@@ -18,3 +18,11 @@ void tools_init(void);
 int tools_alarm_count(void);         // timers and alarms still to ring               // after the network stack is up
 bool tools_run(const char *name, cJSON *params, char *result, size_t n);
 extern volatile bool g_ringing, g_ring_ack;   // an alarm is ringing locally / the user stopped it (tap or button)
+
+// watch mode: Lapinoo still with the time (main.c draws it); asked by the agent's mode_montre tool
+extern volatile bool g_watch;          // the watch face is on screen
+extern volatile bool g_watch_req;      // enter it once his sentence has been spoken
+extern volatile int g_watch_style;     // -1 = keep, else CLOCK_DIGITS / CLOCK_HANDS
+extern volatile int g_watch_home;      // -1 = keep, 0 = not any more: stay in the normal mode (mode_montre actif=false)
+// the relay's clock message: the time, and the user's time zone as a POSIX rule (kept in NVS)
+void tools_set_clock(int64_t epoch, const char *tz, const char *zone);

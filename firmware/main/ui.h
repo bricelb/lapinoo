@@ -3,7 +3,7 @@
 #include <stdbool.h>
 #define UI_NLEVELS 5
 #define UI_ACT_SLEEP UI_NLEVELS   // index returned by ui_hit_volume for the Dodo pill
-typedef struct { int x, y; } ui_tap_t;
+typedef struct { int x, y, ms; } ui_tap_t;   // ms: how long the finger stayed
 void ui_init(void);                 // after audio_start (shares its I2C bus)
 bool ui_get_tap(ui_tap_t *t, int wait_ms);
 void ui_fake_tap(int x, int y);   // a tap from the USB console (tests)
