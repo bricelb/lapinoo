@@ -47,7 +47,7 @@ le reste et ne laisse jamais sortir une clé d'API.
    `talk.py` permet déjà de parler à Lapinou depuis un ordinateur.
 3. **Accès depuis l'extérieur** : un tunnel ou un reverse proxy en HTTPS vers le port 8780, pour que la montre
    joigne le relais en `wss://` hors de chez toi.
-4. **Animations et sons** : télécharge-les depuis la [release media-v0.2](https://github.com/bricelb/lapinoo/releases/tag/media-v0.2)
+4. **Animations et sons** : télécharge-les depuis la [release media-v0.3](https://github.com/bricelb/lapinoo/releases/tag/media-v0.3)
    (voir ci-dessous).
 5. **Firmware** : suis [`firmware/README.md`](firmware/README.md) : générer `secrets/nvs_cfg.bin` (Wi-Fi, adresse
    du relais, jeton), compiler avec ESP-IDF 5.5, flasher.
@@ -56,19 +56,27 @@ le reste et ne laisse jamais sortir une clé d'API.
 
 ## Animations et sons
 
-La [release media-v0.2](https://github.com/bricelb/lapinoo/releases/tag/media-v0.2) contient :
+La [release media-v0.3](https://github.com/bricelb/lapinoo/releases/tag/media-v0.3) contient un jeu de fichiers par
+montre :
 
-- `lapinoo-sd-card.zip` : tout le contenu de la carte microSD, rangé comme sur la carte (`lapinoo/…`) : le pack
-  principal, les scènes (jeu, histoire, réglages, peintre, extras), les sons et les tableaux du chevalet.
-- `avatar.tdv` : le pack principal seul (12 boucles, 360 px), pour le flasher directement.
+| Montre | Carte microSD | Pack principal seul | Adresse en flash |
+| --- | --- | --- | --- |
+| 1.85B (ronde, 360 px) | `lapinoo-sd-85b.zip` | `avatar-360.tdv` | `0x310000` |
+| AMOLED 2.06 (410 × 502 px) | `lapinoo-sd-06.zip` | `avatar-410.tdv` | `0x290000` |
+
+Chaque zip contient tout le contenu de la carte, rangé comme sur la carte (`lapinoo/…`) : le pack principal, les
+scènes (jeu, histoire, réglages, peintre, extras), les sons, les tableaux du chevalet et les histoires animées
+(`contes/`).
 
 Installation :
 
-1. Formate une carte microSD en FAT32 et dézippe `lapinoo-sd-card.zip` à sa racine : tu dois obtenir
-   `lapinoo/avatar.tdv`, `lapinoo/extras.tdv`, `lapinoo/snd/…`, `lapinoo/photos/…`.
+1. Formate une carte microSD en FAT32 et dézippe le zip de ta montre à sa racine : tu dois obtenir
+   `lapinoo/avatar.tdv`, `lapinoo/extras.tdv`, `lapinoo/snd/…`, `lapinoo/photos/…`, `lapinoo/contes/…`.
 2. Mets la carte dans la montre. Au démarrage, le firmware voit que `lapinoo/avatar.tdv` diffère de la flash et le
-   recopie, puis joue. Tu peux aussi flasher `avatar.tdv` toi-même à l'adresse `0x310000` (voir
+   recopie, puis joue. Tu peux aussi flasher le pack principal toi-même à l'adresse du tableau (voir
    [`firmware/README.md`](firmware/README.md)).
+
+Tu peux aussi copier un fichier sur la carte sans la retirer, par le câble USB, avec `tools/sd_upload.py`.
 
 Sans carte, la montre fonctionne avec le seul pack en flash, sans scènes ni sons. Les empreintes sha256 sont dans les
 notes de la release.
