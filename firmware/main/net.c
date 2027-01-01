@@ -1198,7 +1198,10 @@ static void console_task(void *arg)
             FILE *f = fopen(path, "wb");
             uint8_t *buf = heap_caps_malloc(32768, MALLOC_CAP_SPIRAM);
             long got = 0; int fill = 0;
-            ESP_LOGI(TAG, "usb: upload %s, %ld bytes %s", uname, usz, f && buf ? "ready" : "FAILED (no card?)");
+            // the host waits for these two lines: written straight to the port, a busy log may drop them
+            char msg[96];
+            int ml = snprintf(msg, sizeof(msg), "usb: upload %s, %ld bytes %s\n", uname, usz, f && buf ? "ready" : "FAILED (no card?)");
+            usb_serial_jtag_write_bytes(msg, ml, pdMS_TO_TICKS(200));
             int64_t t0 = esp_timer_get_time();
             // 1 KB blocks, each acknowledged with 0x06 once read: the driver has no flow control
             while (f && buf && got < usz) {
@@ -1218,8 +1221,9 @@ static void console_task(void *arg)
             char final[64];
             snprintf(final, sizeof(final), "/sdcard/lapinoo/%s", uname);
             if (got == usz && f) { remove(final); rename(path, final); }
-            ESP_LOGI(TAG, "usb: upload %s: %ld bytes in %lld ms -> %s", uname, got, (esp_timer_get_time() - t0) / 1000,
-                     got == usz && f ? "done (restart to use it)" : "INCOMPLETE");
+            ml = snprintf(msg, sizeof(msg), "usb: upload %s: %ld bytes in %lld ms -> %s\n", uname, got, (esp_timer_get_time() - t0) / 1000,
+                          got == usz && f ? "done (restart to use it)" : "INCOMPLETE");
+            usb_serial_jtag_write_bytes(msg, ml, pdMS_TO_TICKS(200));
             n = 0;
             continue;
         }
