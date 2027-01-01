@@ -35,6 +35,12 @@ int batt_mv(void), batt_pct(void), batt_ma(void);   // main.c (BQ27220 gauge)
 #include "audio.h"
 #include "adpcm.h"
 #include "net.h"
+#include "board.h"
+#if defined(BOARD_06)
+#define FW_HELLO "3.5-06"
+#else
+#define FW_HELLO "3.5"
+#endif
 #include "tools.h"
 
 static const char *TAG = "net";
@@ -59,7 +65,7 @@ static volatile uint32_t s_rx_audio;
 static volatile int64_t s_last_activity;   // last real speech (either side)
 static volatile bool s_session;            // a conversation is open (button pressed)
 static volatile bool s_end_req, s_open_req;
-volatile bool g_sleep, g_wake_req;
+volatile bool g_sleep, g_wake_req, g_conte_req;
 static volatile bool s_wifi_off;   // stopped on purpose while asleep
 
 // Presence link (duo mode on the relay): while the watch is awake the link to the relay stays up between
@@ -368,7 +374,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
         char hello[200];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo 3.4\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"boot\":%u,\"rssi\":%d,\"presence\":1,\"converse\":1,\"asleep\":%d,\"open\":%d}",
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo " FW_HELLO "\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"boot\":%u,\"rssi\":%d,\"presence\":1,\"converse\":1,\"asleep\":%d,\"open\":%d}",
                          (unsigned)boot_id(), ap.rssi, s_asleep ? 1 : 0, s_session ? 1 : 0);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;
@@ -1153,6 +1159,7 @@ static void wifireset_task(void *arg)
 //   portal     open the setup network LAPINOO-XXXX now, staying on the home network (its page then also
 //              answers on the watch's home address)
 //   wifireset  forget the networks added from the setup page
+//   conte      tell a little story now (contes/ on the card)
 //   u <size> <name>   receive <size> raw bytes and write them to the card as /sdcard/lapinoo/<name>
 //                     (tools/sd_upload.py: new animation packs without taking the card out)
 // Logs go out through the USB driver without waiting: when the Mac opened the port once and then closed
@@ -1179,17 +1186,22 @@ static void console_task(void *arg)
         line[n] = 0;
         long usz; char uname[32];
         if (n > 4 && line[0] == 'u' && sscanf(line + 2, "%ld %31s", &usz, uname) == 2 && usz > 0 &&
-            !strchr(!strncmp(uname, "snd/", 4) ? uname + 4 : !strncmp(uname, "photos/", 7) ? uname + 7 : uname, '/') &&
-            !strstr(uname, "..")) {   // sounds go in snd/, the painting's photos in photos/
+            !strchr(!strncmp(uname, "snd/", 4) ? uname + 4 : !strncmp(uname, "photos/", 7) ? uname + 7 :
+                    !strncmp(uname, "contes/", 7) ? uname + 7 : uname, '/') &&
+            !strstr(uname, "..")) {   // sounds go in snd/, the painting's photos in photos/, the stories in contes/
             char path[64];
             snprintf(path, sizeof(path), "/sdcard/lapinoo/upload.tmp");   // 8.3 name: long names may be off
             mkdir("/sdcard/lapinoo", 0777);
             mkdir("/sdcard/lapinoo/snd", 0777);
             mkdir("/sdcard/lapinoo/photos", 0777);
+            mkdir("/sdcard/lapinoo/contes", 0777);
             FILE *f = fopen(path, "wb");
             uint8_t *buf = heap_caps_malloc(32768, MALLOC_CAP_SPIRAM);
             long got = 0; int fill = 0;
-            ESP_LOGI(TAG, "usb: upload %s, %ld bytes %s", uname, usz, f && buf ? "ready" : "FAILED (no card?)");
+            // the host waits for these two lines: written straight to the port, a busy log may drop them
+            char msg[96];
+            int ml = snprintf(msg, sizeof(msg), "usb: upload %s, %ld bytes %s\n", uname, usz, f && buf ? "ready" : "FAILED (no card?)");
+            usb_serial_jtag_write_bytes(msg, ml, pdMS_TO_TICKS(200));
             int64_t t0 = esp_timer_get_time();
             // 1 KB blocks, each acknowledged with 0x06 once read: the driver has no flow control
             while (f && buf && got < usz) {
@@ -1209,8 +1221,9 @@ static void console_task(void *arg)
             char final[64];
             snprintf(final, sizeof(final), "/sdcard/lapinoo/%s", uname);
             if (got == usz && f) { remove(final); rename(path, final); }
-            ESP_LOGI(TAG, "usb: upload %s: %ld bytes in %lld ms -> %s", uname, got, (esp_timer_get_time() - t0) / 1000,
-                     got == usz && f ? "done (restart to use it)" : "INCOMPLETE");
+            ml = snprintf(msg, sizeof(msg), "usb: upload %s: %ld bytes in %lld ms -> %s\n", uname, got, (esp_timer_get_time() - t0) / 1000,
+                          got == usz && f ? "done (restart to use it)" : "INCOMPLETE");
+            usb_serial_jtag_write_bytes(msg, ml, pdMS_TO_TICKS(200));
             n = 0;
             continue;
         }
@@ -1226,6 +1239,9 @@ static void console_task(void *arg)
         } else if (n == 4 && !strncmp(line, "batt", 4)) {   // the battery gauge's raw registers
             extern void batt_dump(void);
             batt_dump();
+        } else if (n == 5 && !strncmp(line, "conte", 5)) {
+            ESP_LOGI(TAG, "usb: story");
+            g_conte_req = true;
         } else if (n == 9 && !strncmp(line, "wifireset", 9)) {   // forget the networks added from the setup page
             xTaskCreatePinnedToCore(wifireset_task, "wifireset", 3072, NULL, 3, NULL, 0);   // flash write: not from a PSRAM stack
         } else if (n == 1 && line[0] == 'b') {

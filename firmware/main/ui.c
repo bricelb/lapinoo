@@ -17,13 +17,20 @@
 #include "codec_init.h"
 #include "audio.h"
 #include "ui.h"
+#include "board.h"
 
 static const char *TAG = "ui";
 
-#define TP_ADDR 0x15
-#define TP_RST 1      // 1.85B: GPIO1 (INT on GPIO4, unused: polled)
-#define W 360
+#if defined(BOARD_06)
+#define TP_RST 9      // 2.06: GPIO9 (INT on GPIO38, unused: polled); FT6146 at 0x38 or CST820B at 0x15
+#else
+#define TP_RST 1      // 1.85B: GPIO1 (INT on GPIO4, unused: polled); CST816 at 0x15
+#endif
+#define W 360         // the settings screens are laid out for 360 px (centred in the 410 px square on the 06)
+#define AW ANIM_W     // the animation square
+#define UO ((AW - W) / 2)   // offset of the settings screens in the animation square
 #define TP_FLIP 0     // 1 if the touch panel turns out mounted rotated 180 deg
+static int s_tp_addr = 0x15;
 
 static i2c_master_dev_handle_t s_tp;
 static QueueHandle_t s_taps;
@@ -59,7 +66,7 @@ static bool tp_read(int *x, int *y)
     if (i2c_master_transmit_receive(s_tp, &reg, 1, pos, 4, 50) != ESP_OK) return false;
     *x = ((pos[0] & 0x0f) << 8) | pos[1];
     *y = ((pos[2] & 0x0f) << 8) | pos[3];
-    if (TP_FLIP) { *x = W - *x; *y = W - *y; }
+    if (TP_FLIP) { *x = AW - *x; *y = AW - *y; }
     return true;
 }
 
@@ -96,16 +103,22 @@ void ui_init(void)
 
     i2c_master_bus_handle_t bus = get_i2c_bus_handle(0);   // opened by the codec init
     if (!bus) { ESP_LOGE(TAG, "no I2C bus: touch disabled"); return; }
-    i2c_device_config_t dc = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = TP_ADDR, .scl_speed_hz = 400000};
-    if (i2c_master_bus_add_device(bus, &dc, &s_tp) != ESP_OK) { ESP_LOGE(TAG, "touch add failed"); return; }
     gpio_config_t io = {.pin_bit_mask = 1ULL << TP_RST, .mode = GPIO_MODE_OUTPUT, .pull_up_en = GPIO_PULLUP_ENABLE};
     gpio_config(&io);
     gpio_set_level(TP_RST, 0); vTaskDelay(pdMS_TO_TICKS(20));
-    gpio_set_level(TP_RST, 1); vTaskDelay(pdMS_TO_TICKS(100));
-    // the controller dozes after a few seconds without a touch and then misses light taps: keep it awake
+    gpio_set_level(TP_RST, 1); vTaskDelay(pdMS_TO_TICKS(120));
+#if defined(BOARD_06)
+    // two touch chips are fitted on this board: FT6146 (0x38) or CST820B (0x15); both report the first finger
+    // at registers 0x02..0x06 the same way
+    s_tp_addr = i2c_master_probe(bus, 0x38, 100) == ESP_OK ? 0x38 : 0x15;
+#endif
+    i2c_device_config_t dc = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = s_tp_addr, .scl_speed_hz = 400000};
+    if (i2c_master_bus_add_device(bus, &dc, &s_tp) != ESP_OK) { ESP_LOGE(TAG, "touch add failed"); return; }
+    // the CST8xx dozes after a few seconds without a touch and then misses light taps: keep it awake
     uint8_t no_sleep[2] = {0xFE, 0x01};
-    if (i2c_master_transmit(s_tp, no_sleep, 2, 50) != ESP_OK) ESP_LOGW(TAG, "could not disable touch auto-sleep");
-    xTaskCreatePinnedToCore(touch_task, "touch", 3072, NULL, 4, NULL, 0);
+    if (s_tp_addr == 0x15 && i2c_master_transmit(s_tp, no_sleep, 2, 50) != ESP_OK) ESP_LOGW(TAG, "could not disable touch auto-sleep");
+    ESP_LOGI(TAG, "touch chip at 0x%02x", s_tp_addr);
+    xTaskCreatePinnedToCoreWithCaps(touch_task, "touch", 3072, NULL, 4, NULL, 0, MALLOC_CAP_SPIRAM);
     ESP_LOGI(TAG, "touch ready, volume %s", LABELS[s_level]);
 }
 
@@ -271,7 +284,7 @@ void ui_bubble_set(const char *const *lines, int n)
     s_bw = 0;
     free(s_bub); free(s_bub_m);
     s_bub = img; s_bub_m = m;
-    s_bx = (W - w) / 2; s_by = 326 - th; s_bh = th; s_bw = w;
+    s_bx = (AW - w) / 2; s_by = 326 * AW / 360 - th; s_bh = th; s_bw = w;
     s_bub_gen++;
 }
 
@@ -340,6 +353,15 @@ static void disc(uint16_t *fb, int stride, int cx, int cy, int rad, uint16_t col
             if (x * x + y * y <= rad * rad && cy + y >= 0 && cy + y < W && cx + x >= 0 && cx + x < W) fb[(cy + y) * stride + cx + x] = col;
 }
 
+#if defined(BOARD_06)
+static void disc_any(uint16_t *fb, int stride, int cx, int cy, int rad, uint16_t col)   // anywhere on the panel
+{
+    for (int y = -rad; y <= rad; y++)
+        for (int x = -rad; x <= rad; x++)
+            if (x * x + y * y <= rad * rad && cy + y >= 0 && cy + y < SCREEN_H && cx + x >= 0 && cx + x < AW) fb[(cy + y) * stride + cx + x] = col;
+}
+#endif
+
 static void icon(uint16_t *fb, int stride, int id, int cx, int cy)
 {
     const uint8_t *m = ICON_PX[id];
@@ -350,7 +372,7 @@ static void icon(uint16_t *fb, int stride, int id, int cx, int cy)
         }
 }
 
-#define FW_VERSION "3.4 beta"
+#define FW_VERSION "3.5 beta"
 #define BTN_R 34
 typedef struct { int cx, cy, r, id; } btn_t;
 static btn_t s_btn[6];
@@ -360,7 +382,7 @@ static const int GX[2] = {125, 235}, GY[2] = {128, 220};
 static void screen_begin(uint16_t *fb, int stride)
 {
     const uint16_t bg = RGB(34, 27, 24);
-    for (int y = 0; y < W; y++) for (int x = 0; x < stride; x++) fb[y * stride + x] = bg;
+    for (int y = 0; y < W; y++) for (int x = 0; x < W; x++) fb[y * stride + x] = bg;
     ftext(fb, stride, &F_SM, W / 2, 297, "Lapinoo " FW_VERSION, 190, 170, 155);
     ftext(fb, stride, &F_SM, W / 2, 315, "More infos on www.lapinoo.app", 190, 170, 155);
     s_nbtn = 0;
@@ -502,9 +524,15 @@ static void draw(uint16_t *fb, int stride, int sc, const ui_hooks_t *h, const ch
     }
 }
 
-int ui_settings(uint16_t *fb, int stride, const ui_hooks_t *h)
+int ui_settings_at(uint16_t *fb, int stride, const ui_hooks_t *h, int start)
 {
-    int sc = SC_MAIN;
+    int sc = start == UI_START_WIFI ? SC_WIFI : SC_MAIN;
+    bool wifi_only = start == UI_START_WIFI;   // opened from the bar's Wi-Fi button: Back closes
+    if (UO) {   // the 06: the 360 px screens in the middle of the 410 px square, on the same background
+        const uint16_t bg = RGB(34, 27, 24);
+        for (int y = 0; y < AW; y++) for (int x = 0; x < AW; x++) fb[y * stride + x] = bg;
+        fb += UO * stride + UO;
+    }
     char ssid[33] = "";
     int rssi = 0;
     bool blink = true;
@@ -524,7 +552,7 @@ int ui_settings(uint16_t *fb, int stride, const ui_hooks_t *h)
         ui_tap_t tp;
         while (id < 0) {
             esp_task_wdt_reset();
-            if (ui_get_tap(&tp, 100)) { id = hit(tp.x, tp.y); if (id < 0 && sc != SC_MAIN) until = esp_timer_get_time() + 15000000; continue; }
+            if (ui_get_tap(&tp, 100)) { id = hit(tp.x - UO, tp.y - UO); if (id < 0 && sc != SC_MAIN) until = esp_timer_get_time() + 15000000; continue; }
             if (esp_timer_get_time() > until) return UI_DONE;
             if (sc == SC_BATT && h->batt_pct() < 5) {   // blink
                 static int64_t t;
@@ -553,5 +581,50 @@ int ui_settings(uint16_t *fb, int stride, const ui_hooks_t *h)
         case B_BATT: sc = SC_BATT; break;
         case B_ANY: sc = sc == SC_BATT ? SC_POWER : SC_WIFI; break;
         }
+        (void)wifi_only;
     }
 }
+
+int ui_settings(uint16_t *fb, int stride, const ui_hooks_t *h) { return ui_settings_at(fb, stride, h, UI_START_MAIN); }
+
+#if defined(BOARD_06)
+// ---------------------------------------------------------------- the 06's button bar (under the animation)
+// pulled in and up: the screen's corners are rounded and cut the outer discs
+static const int BAR_X[4] = {88, 166, 244, 322};
+#define BAR_R 28
+#define BAR_CY 452
+static int s_vol_before_mute = 3;
+
+void ui_toggle_mute(void)
+{
+    if (s_level > 0) { s_vol_before_mute = s_level; ui_set_level(0, true); }
+    else ui_set_level(s_vol_before_mute > 0 ? s_vol_before_mute : 3, true);
+}
+
+void ui_bar_draw(uint16_t *fb, int stride, const ui_bar_t *b)
+{
+    const uint16_t *c = cols();
+    const uint16_t accent = c[0], grey = c[1], blue = c[2], red = c[3], night = RGB(60, 70, 140);
+    // black from the animation's last row: rows 410-415 are never sent by the animation, left alone they show noise
+    for (int y = AW; y < SCREEN_H; y++) for (int x = 0; x < AW; x++) fb[y * stride + x] = 0;   // black: AMOLED off
+    int cy = BAR_CY;
+    struct { uint16_t col; int ic; } k[4] = {
+        {s_level == 0 ? red : grey, s_level == 0 ? IC_MUTE : IC_VOLUME},
+        {b->asleep ? night : grey, IC_MOON},
+        {b->bright_max ? accent : grey, IC_SUN},
+        {b->wifi_ok ? blue : red, IC_WIFI},
+    };
+    for (int i = 0; i < 4; i++) {
+        disc_any(fb, stride, BAR_X[i], cy, BAR_R, k[i].col);
+        icon(fb, stride, k[i].ic, BAR_X[i], cy);
+    }
+}
+
+int ui_bar_hit(int x, int y)
+{
+    if (y < TOUCH_BAR_Y) return -1;
+    int best = -1, bd = 1 << 30;   // the nearest disc: the outer ones also take the screen's edges
+    for (int i = 0; i < 4; i++) { int d = abs(x - BAR_X[i]); if (d < bd) { bd = d; best = i; } }
+    return best;
+}
+#endif

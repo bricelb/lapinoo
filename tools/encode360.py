@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Encode new Seedance clips into a 360 px TDV1 pack for the ESP32-S3-Touch-LCD-1.85B.
+"""Encode new Seedance clips into a 360 px TDV1 pack for the ESP32-S3-Touch-LCD-1.85B
+(or another size with env SIZE, e.g. SIZE=410 for the 410 x 410 animation area of the AMOLED 2.06 "06").
 
 Usage:
   encode360.py ref.png out.tdv [--base pack.tdv | --key pack.tdv] name=clip.mp4[@intro] ...
@@ -31,7 +32,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import encode_td as E          # 466 px clip pipeline (frames, lock_background, geometry)
 import resize_td as R          # TDV1 reading / decoding / tile encoding
 
-S, T = 360, 16
+S, T = int(os.environ.get('SIZE', '360')), 16
 TX = (S + T - 1) // T
 P = TX * T
 THR = float(os.environ.get('THR', '8'))
@@ -83,7 +84,7 @@ def main():
     report = {}
     if base:
         b, W, tx, bl = R.read_pack(base)
-        assert W == S and tx == TX, 'base pack is not 360 px'
+        assert W == S and tx == TX, 'base pack is not %d px' % S
         for name, n, flags, off, size in bl:
             if not only_key or name == 'neutre':
                 loops.append((name, n, flags, b[off:off + size]))
