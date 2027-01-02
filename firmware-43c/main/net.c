@@ -285,6 +285,8 @@ static void on_json(const char *txt, int len)
         cJSON *e = cJSON_GetObjectItem(m, "epoch");
         tools_set_clock(cJSON_IsNumber(e) ? (int64_t)e->valuedouble : 0, cJSON_GetStringValue(cJSON_GetObjectItem(m, "tz")),
                         cJSON_GetStringValue(cJSON_GetObjectItem(m, "zone")));
+    } else if (!strcmp(type, "hold")) {   // duo: a scene is being played with the other watch, do not doze off meanwhile
+        s_last_activity = esp_timer_get_time();
     } else if (!strcmp(type, "converse")) {   // duo: a character asked the user something, his answer is awaited
         if (!g_sleep && !s_session) { ESP_LOGI(TAG, "conversation opened by the relay"); s_open_req = true; }
     } else if (!strcmp(type, "wake")) {   // the relay wakes the character (a message from the other one)

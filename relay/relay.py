@@ -3208,9 +3208,29 @@ class DuoManager:
             for k in pair:
                 await self.gesture(k, tool, {"actif": on})
 
+    async def hold(self, pair):
+        """while a scene plays, both watches are told now and then that it goes on: a long wait for the other one's line
+        (a Wi-Fi stall) must not send a watch to its watch face or to sleep, which would end the scene"""
+        try:
+            while True:
+                for k in pair:
+                    s = self.present.get(k)
+                    if s is not None and not s.dev.closed:
+                        await s.to_watch({"type": "hold"})
+                await asyncio.sleep(15)
+        except asyncio.CancelledError:
+            pass
+
     async def scene(self, me, genre, sujet, talker=None, since=0.0, answer=None, joueur="eux"):
         you = self.other(me)
         pair = (me, you)
+        keep = asyncio.create_task(self.hold(pair))
+        try:
+            return await self.scene_(me, you, pair, genre, sujet, talker, since, answer, joueur)
+        finally:
+            keep.cancel()
+
+    async def scene_(self, me, you, pair, genre, sujet, talker, since, answer, joueur):
         old = self.st.get("scene") if answer is not None else None
         if old:
             pair, genre, sujet = (old["pair"][0], old["pair"][1]), old["genre"], old.get("sujet", "")

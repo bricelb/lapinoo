@@ -360,6 +360,8 @@ static void on_json(const char *txt, int len)
         int mo, d;
         if (b && sscanf(b, "%d-%d", &mo, &d) == 2 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) msg_set_birthday(mo - 1, d);
         else msg_set_birthday(-1, -1);
+    } else if (!strcmp(type, "hold")) {   // duo: a scene is being played with the other watch, do not doze off meanwhile
+        s_last_activity = esp_timer_get_time();
     } else if (!strcmp(type, "converse")) {   // duo: a character asked the user something, his answer is awaited
         if (!g_sleep && !s_session) { ESP_LOGI(TAG, "conversation opened by the relay"); s_open_req = true; }
     } else if (!strcmp(type, "wake")) {   // the relay wakes Lapinou (a message from the other character)
