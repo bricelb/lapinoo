@@ -1109,7 +1109,7 @@ static void session_task(void *arg)
             // the relay holds the next line until this arrives: a send that times out (the link busy
             // receiving) is tried again, for up to 10 s
             if (played_due && s_ws_up) {
-                if (esp_websocket_client_send_text(s_ws, "{\"type\":\"played\"}", 17, pdMS_TO_TICKS(300)) >= 0
+                if (esp_websocket_client_send_text(s_ws, "{\"type\":\"played\"}", 17, pdMS_TO_TICKS(5000)) >= 0
                     || now - played_due > 10000000) played_due = 0;
             }
         }
@@ -1142,7 +1142,8 @@ static void session_task(void *arg)
                 last_buf = now;
                 char js[48];
                 int n = snprintf(js, sizeof(js), "{\"type\":\"buf\",\"ms\":%d}", ms);
-                esp_websocket_client_send_text(s_ws, js, n, pdMS_TO_TICKS(100));
+                // (a short timeout here aborts the whole link when Wi-Fi is slow, cutting the answer: 5 s, like the others)
+                esp_websocket_client_send_text(s_ws, js, n, pdMS_TO_TICKS(5000));
             }
         }
         {
@@ -1156,7 +1157,7 @@ static void session_task(void *arg)
                 int n = snprintf(js, sizeof(js), "{\"type\":\"stats\",\"rssi\":%d,\"ch\":%d,\"underruns\":%u,\"gaps300\":%d,"
                                  "\"gap_max\":%d,\"up_max\":%d,\"batt_mv\":%d,\"batt_pct\":%d,\"batt_ma\":%d,\"moves\":%d,\"roams\":%d}", ap.rssi, ap.primary,
                                  audio_underruns() - s_st_ur0, s_st_gaps, s_st_gap_max, s_st_up_max, batt_mv(), batt_pct(), batt_ma(), s_moves, s_roams);
-                esp_websocket_client_send_text(s_ws, js, n, pdMS_TO_TICKS(200));
+                esp_websocket_client_send_text(s_ws, js, n, pdMS_TO_TICKS(5000));
             }
         }
         if (s_open_req) { s_open_req = false; if (!s_session) session_open(); }

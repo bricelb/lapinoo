@@ -1253,6 +1253,48 @@ static bool at_middle(int x, int y)
 #define LONG_PRESS_MS 1000
 
 // returns when the watch face is left
+// the films' day (see the films block in the main loop): the times drawn each morning, and what has played
+static int fs_day = -1, fs_fete_min, fs_wx_min, fs_msg_min, fs_send_min;
+static bool fs_msg_day, fs_send_day;
+static char fs_wx_last[12];
+static int64_t fs_wx_last_t, fs_film_t, s_watch_hold;
+
+static void films_new_day(const struct tm *lt)
+{
+    if (lt->tm_year <= 124 || lt->tm_yday == fs_day) return;
+    fs_day = lt->tm_yday;
+    fs_fete_min = 9 * 60 + esp_random() % 150;       // 9:00 - 11:30
+    fs_wx_min = 8 * 60 + 30 + esp_random() % 120;    // 8:30 - 10:30
+    fs_msg_min = 10 * 60 + esp_random() % 570;       // 10:00 - 19:30 (missed while asleep: until 20:30)
+    fs_msg_day = esp_random() % 3 != 0;
+    fs_send_min = SEND_FROM_MIN + esp_random() % (SEND_TO_MIN - SEND_FROM_MIN);
+    fs_send_day = (int)(esp_random() % 100) < SEND_DAY_PCT;
+    s_reply_kind = 0;   // (a reply never waits for the next day)
+}
+
+// on the watch face (Wi-Fi off): is a film of the day due? Then he leaves the face for it, and comes back to
+// it a minute later. Only the films that wait for a time of day: the special day, the morning weather (its
+// sky comes with the Wi-Fi), a message, a reply, his own message. A weather change is not seen meanwhile.
+static bool films_due(void)
+{
+    time_t t = time(NULL);
+    struct tm lt;
+    localtime_r(&t, &lt);
+    if (lt.tm_year <= 124 || g_sleep) return false;
+    films_new_day(&lt);
+    int m = lt.tm_hour * 60 + lt.tm_min;
+    int64_t now = esp_timer_get_time();
+    bool gap = !fs_film_t || now - fs_film_t > 10 * 60000000LL;
+    char pick[8];
+    if (g_msg_req[0]) return true;   // USB test
+    if (gap && m >= fs_fete_min && m < 21 * 60 + 30 && msg_fete_today(&lt) && !msg_today("fete", &lt)) return true;
+    if (gap && m >= fs_wx_min && m < 21 * 60 && !msg_today("wx_n", &lt) && msg_weather_film("pluie")) return true;
+    if (gap && fs_msg_day && m >= fs_msg_min && m < 20 * 60 + 30 && !msg_today("msg_n", &lt) && msg_pick(pick, sizeof(pick))) return true;
+    if (s_reply_kind && now >= s_reply_at && m < 22 * 60) return true;
+    if (gap && fs_send_day && m >= fs_send_min && m < 22 * 60 && msg_has_phone() && !msg_today("send_n", &lt)) return true;
+    return false;
+}
+
 static void watch_mode(bool have_sleep)
 {
     if (g_watch_style >= 0) { s_watch_style = g_watch_style; g_watch_style = -1; }
@@ -1288,6 +1330,14 @@ static void watch_mode(bool have_sleep)
         int cur = known ? lt.tm_min : -1;
         if (cur == last_min && known == known_was) continue;
         bool first = last_min == -2, redraw = last_min == -3;
+        static int64_t due_left;   // (a film that could not play: the face waits 15 min before trying again)
+        if (!first && !redraw && (!due_left || esp_timer_get_time() - due_left > 900000000LL) && films_due()) {
+            due_left = esp_timer_get_time();   // a film of the day: he leaves the face for it
+            ESP_LOGI(TAG, "watch face: a film is due");
+            s_watch_hold = esp_timer_get_time() + 150000000LL;   // 2.5 min for the Wi-Fi, the relay and the film
+            net_wake();
+            break;
+        }
         last_min = cur; known_was = known;
         // daytime, once the face is up: a story on the hour, a surprise on the quarters (not on a low battery)
         if (!first && !redraw && known && !night && (batt_pct() < 0 || batt_pct() >= 15 || on_usb())) {
@@ -1324,7 +1374,8 @@ static void watch_mode(bool have_sleep)
     s_clock_src = s_clock_bg = NULL;
     s_clock_src_kind = s_clock_bg_kind = -1;
     while (ui_get_tap(&tap, 0)) {}
-    ESP_LOGI(TAG, "watch mode left (%s)", net_session_active() ? "button: talking" : g_ringing ? "alarm" : "tap");
+    ESP_LOGI(TAG, "watch mode left (%s)", net_session_active() ? "button: talking" : g_ringing ? "alarm" :
+             s_watch_hold > esp_timer_get_time() ? "a film" : "tap");
     backlight(s_bright);
     s_cur_cat = -2;
     if (s_cats != &s_flash_cats) { use_pack(&s_flash_pack); s_cats = &s_flash_cats; s_key = s_cats->key; }
@@ -1494,7 +1545,7 @@ void app_main(void)
             bool go = g_watch_req && !g_ringing && (audio_answer_played() || now - asked > 6000000) && now - quiet > 1200000;
             if (!go && s_watch_home && !g_watch_req && !g_sleep && !g_sleep_req && !g_ringing && !net_session_active() &&
                 !net_duo_busy() && !net_portal_active() && !g_game && !g_story && s_cats == &s_flash_cats &&
-                now - talk > 60000000 && now - quiet > 60000000)
+                now - talk > 60000000 && now - quiet > 60000000 && now > s_watch_hold && now - fs_film_t > 60000000)
                 go = true;
             if (go) {
                 g_watch_req = false;
@@ -1781,29 +1832,16 @@ void app_main(void)
         }
         {   // films from msg/: the special day's film, the weather now (in the morning, when it changes, and after
             // he has given the weather), and on two days in three a video message from Yeeti or Bobaar
-            static int day = -1, fete_min, wx_min, msg_min, send_min;
-            static bool msg_day, send_day;
-            static char wx_last[12];
-            static int64_t wx_last_t, film_t;
             time_t t = time(NULL);
             struct tm lt;
             localtime_r(&t, &lt);
             int64_t now = esp_timer_get_time();
             bool known = lt.tm_year > 124;
-            if (known && lt.tm_yday != day) {
-                day = lt.tm_yday;
-                fete_min = 9 * 60 + esp_random() % 150;       // 9:00 - 11:30
-                wx_min = 8 * 60 + 30 + esp_random() % 120;    // 8:30 - 10:30
-                msg_min = 10 * 60 + esp_random() % 570;       // 10:00 - 19:30 (missed while asleep: until 20:30)
-                msg_day = esp_random() % 3 != 0;
-                send_min = SEND_FROM_MIN + esp_random() % (SEND_TO_MIN - SEND_FROM_MIN);
-                send_day = (int)(esp_random() % 100) < SEND_DAY_PCT;
-                s_reply_kind = 0;   // (a reply never waits for the next day)
-            }
+            films_new_day(&lt);
             int m = lt.tm_hour * 60 + lt.tm_min;
             bool idle = known && c == CAT_IDLE && s_cats == &s_flash_cats && !net_session_active() && !net_duo_busy() && !g_sleep &&
                         !g_game && !g_story && !g_ringing && !s_sfx_on && audio_play_buffered_ms() == 0;
-            bool gap = !film_t || now - film_t > 10 * 60000000LL;   // never two films in a row
+            bool gap = !fs_film_t || now - fs_film_t > 10 * 60000000LL;   // never two films in a row
             const char *code;
             char pick[8];
             if (g_msg_req[0] && !g_sleep && !net_session_active()) {   // USB tests
@@ -1811,46 +1849,46 @@ void app_main(void)
                 snprintf(req, sizeof(req), "%s", g_msg_req);
                 g_msg_req[0] = 0;
                 if (!strncmp(req, "ciel ", 5)) msg_set_weather(req + 5);
-                else if (!strncmp(req, "envoi ", 6)) { if (send_message(req[6])) { film_t = now; continue; } }
+                else if (!strncmp(req, "envoi ", 6)) { if (send_message(req[6])) { fs_film_t = now; continue; } }
                 else if (!strcmp(req, "reponse")) { if (s_reply_kind) s_reply_at = now; }
                 else if (!strncmp(req, "film ", 5)) { if (play_film(req + 5)) continue; }
-                else if (req[3] == ' ' ? play_message(req + 4) : (msg_pick(pick, sizeof(pick)) && play_message(pick))) { film_t = now; continue; }
+                else if (req[3] == ' ' ? play_message(req + 4) : (msg_pick(pick, sizeof(pick)) && play_message(pick))) { fs_film_t = now; continue; }
             } else if (idle && known) {
                 const char *sky = msg_weather_now(), *wx = msg_weather_film(sky);
                 int wx_n = msg_today("wx_n", &lt);
-                if (gap && m >= fete_min && m < 21 * 60 + 30 && (code = msg_fete_today(&lt)) && !msg_today("fete", &lt)) {
+                if (gap && m >= fs_fete_min && m < 21 * 60 + 30 && (code = msg_fete_today(&lt)) && !msg_today("fete", &lt)) {
                     msg_today_add("fete", &lt);
-                    film_t = now;
+                    fs_film_t = now;
                     if (play_film(code)) continue;
                 } else if (g_meteo_told[0] && now - g_meteo_told_t < 180000000LL && m >= 8 * 60 && m < 21 * 60 + 30 &&
                            net_last_activity() > g_meteo_told_t) {   // he has just given the weather: its film, once
                     code = msg_weather_film(g_meteo_told);
-                    snprintf(wx_last, sizeof(wx_last), "%s", g_meteo_told);
+                    snprintf(fs_wx_last, sizeof(fs_wx_last), "%s", g_meteo_told);
                     g_meteo_told[0] = 0;
                     if (code) {
-                        wx_last_t = film_t = now;
+                        fs_wx_last_t = fs_film_t = now;
                         msg_today_add("wx_n", &lt);
                         if (play_film(code)) continue;
                     }
-                } else if (gap && wx && m >= wx_min && m < 21 * 60 && wx_n < 3 &&
-                           (!wx_n || (strcmp(sky, wx_last) && now - wx_last_t > 3 * 3600000000LL))) {
-                    snprintf(wx_last, sizeof(wx_last), "%s", sky);
-                    wx_last_t = film_t = now;
+                } else if (gap && wx && m >= fs_wx_min && m < 21 * 60 && wx_n < 3 &&
+                           (!wx_n || (strcmp(sky, fs_wx_last) && now - fs_wx_last_t > 3 * 3600000000LL))) {
+                    snprintf(fs_wx_last, sizeof(fs_wx_last), "%s", sky);
+                    fs_wx_last_t = fs_film_t = now;
                     msg_today_add("wx_n", &lt);
                     if (play_film(wx)) continue;
-                } else if (gap && msg_day && m >= msg_min && m < 20 * 60 + 30 && net_online() && !msg_today("msg_n", &lt) &&
+                } else if (gap && fs_msg_day && m >= fs_msg_min && m < 20 * 60 + 30 && net_online() && !msg_today("msg_n", &lt) &&
                            msg_pick(pick, sizeof(pick))) {
                     msg_today_add("msg_n", &lt);
-                    film_t = now;
+                    fs_film_t = now;
                     if (play_message(pick)) continue;
                 } else if (s_reply_kind && now >= s_reply_at && m < 22 * 60 && net_online()) {   // his friend answers
                     s_reply_kind = 0;
-                    film_t = now;
+                    fs_film_t = now;
                     if (play_message(s_reply_code)) continue;
-                } else if (gap && send_day && m >= send_min && m < 22 * 60 && net_online() && msg_has_phone() &&
+                } else if (gap && fs_send_day && m >= fs_send_min && m < 22 * 60 && net_online() && msg_has_phone() &&
                            !msg_today("send_n", &lt)) {   // he writes first
                     msg_today_add("send_n", &lt);
-                    if (send_message(esp_random() % 2 ? 'y' : 'b')) { film_t = now; continue; }
+                    if (send_message(esp_random() % 2 ? 'y' : 'b')) { fs_film_t = now; continue; }
                 }
             }
         }
