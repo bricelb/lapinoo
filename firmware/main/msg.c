@@ -19,6 +19,8 @@ typedef struct { char code[8]; char name[28]; } film_t;
 static film_t s_f[MAX_FILMS];
 static int s_n = -1;
 static bool s_phone;
+static const char *const s_gest[] = {"telprend", "telpose", "sourire", "rire"};   // MSG_TAKE.. in msg.h
+static bool s_has_gest[4];
 char g_msg_req[32];
 
 static void scan(void)
@@ -38,12 +40,20 @@ static void scan(void)
     }
     if (f) fclose(f);
     s_phone = !stat(DIR "/tel.mjp", &st);
+    for (int i = 0; i < 4; i++) {
+        char p[48];
+        snprintf(p, sizeof(p), DIR "/%s.mjp", s_gest[i]);
+        s_has_gest[i] = !stat(p, &st);
+    }
     int ny = 0, nb = 0, nf = 0, nm = 0;
     for (int i = 0; i < s_n; i++) switch (s_f[i].code[0]) { case 'y': ny++; break; case 'b': nb++; break; case 'f': nf++; break; default: nm++; }
-    ESP_LOGI(TAG, "card: %d from Yeeti, %d from Bobaar, %d special days, %d weather films, smartphone %s", ny, nb, nf, nm, s_phone ? "yes" : "no");
+    ESP_LOGI(TAG, "card: %d from Yeeti, %d from Bobaar, %d special days, %d weather films, smartphone %s, "
+             "take/put down/smile/laugh %d%d%d%d", ny, nb, nf, nm, s_phone ? "yes" : "no",
+             s_has_gest[0], s_has_gest[1], s_has_gest[2], s_has_gest[3]);
 }
 
 bool msg_has_phone(void) { scan(); return s_phone; }
+const char *msg_gesture(int g) { scan(); return g >= 0 && g < 4 && s_has_gest[g] ? s_gest[g] : NULL; }
 void msg_path(const char *code, char *out, size_t n) { snprintf(out, n, DIR "/%s", code); }
 
 const char *msg_name(const char *code)
@@ -66,20 +76,28 @@ static void seen_save(uint64_t v)
     if (nvs_open("ui", NVS_READWRITE, &h) == ESP_OK) { nvs_set_u64(h, "msg_seen", v); nvs_commit(h); nvs_close(h); }
 }
 
-bool msg_pick(char *code, size_t n)
+bool msg_pick_from(char kind, char *code, size_t n)
 {
     scan();
     uint64_t seen = seen_load();
     int cand[MAX_FILMS], k = 0;
     for (int pass = 0; pass < 2 && !k; pass++) {
-        for (int i = 0; i < s_n; i++)
-            if ((s_f[i].code[0] == 'y' || s_f[i].code[0] == 'b') && !(seen >> i & 1)) cand[k++] = i;
-        if (!k) { seen = 0; seen_save(0); }   // all seen: a new round
+        uint64_t mine = 0;
+        for (int i = 0; i < s_n; i++) {
+            char c = s_f[i].code[0];
+            if ((c == 'y' || c == 'b') && (!kind || c == kind)) {
+                mine |= 1ULL << i;
+                if (!(seen >> i & 1)) cand[k++] = i;
+            }
+        }
+        if (!k) { seen &= ~mine; seen_save(seen); }   // all of them seen: a new round
     }
     if (!k) return false;
     snprintf(code, n, "%s", s_f[cand[esp_random() % k]].code);
     return true;
 }
+
+bool msg_pick(char *code, size_t n) { return msg_pick_from(0, code, n); }
 
 void msg_mark_seen(const char *code)
 {

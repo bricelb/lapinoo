@@ -1000,23 +1000,39 @@ static void story_day_save(int yday, int n)
 static void stories_told_add(int yday) { story_day_save(yday, story_day_load(yday) + 1); }
 
 // ---------------------------------------------------------------- films from msg/ on the card (msg.c)
-static bool play_film(const char *code)   // a special day, the weather, a message: like a story (a tap ends it)
+static bool play_msg_file(const char *file)   // any film of msg/ by its file name (a tap ends it)
 {
-    if (s_sfx_on || !msg_name(code)) return false;
     char base[48];
-    msg_path(code, base, sizeof(base));
+    msg_path(file, base, sizeof(base));
     story_io_t io = {.fb = s_fb, .stride = FB_W, .size = LCD_W, .push = lcd_push, .stop = story_stop};
     s_story_tapped = false;
     bool ok = film_play(&io, base, 0);
-    if (ok) {
-        s_cur_cat = -2;
-        play(&s_loops[s_key], false);   // back to the rabbit
-    }
+    if (ok) s_cur_cat = -2;
     return ok;
 }
 
-// a video message from a friend: a little chime, the film, then he comments on it and answers it aloud
-// (a conversation the relay opens with what the message shows). A tap during the film skips it all.
+static bool play_film(const char *code)   // a special day, the weather, a message: like a story (a tap ends it)
+{
+    if (s_sfx_on || !msg_name(code)) return false;
+    bool ok = play_msg_file(code);
+    if (ok) play(&s_loops[s_key], false);   // back to the rabbit
+    return ok;
+}
+
+static bool s_answering, s_sending;   // the smartphone loop comes: he answers a message / he writes first
+static int64_t s_send_t;
+
+// a gesture film around a message (smartphone out, put down, smile, laugh): false if not on the card or tapped
+static bool play_gesture(int g)
+{
+    const char *f = msg_gesture(g);
+    if (!f || g_sleep || net_session_active()) return false;
+    return play_msg_file(f) && !s_story_tapped;
+}
+
+// a video message from a friend: a little chime, he takes his smartphone out, the film, he puts it down (it
+// vanishes), then maybe a reaction: he answers his friend aloud (a conversation the relay opens with what the
+// message shows), or he smiles, or he bursts out laughing; then back to idle. A tap skips the rest.
 static bool play_message(const char *code)
 {
     const char *name = msg_name(code);
@@ -1025,10 +1041,29 @@ static bool play_message(const char *code)
     s_next_voice = false;
     sfx_play_ex("notif", true);   // (when the card has it)
     for (int i = 0; i < 150 && s_sfx_on; i++) vTaskDelay(pdMS_TO_TICKS(20));
-    if (!play_film(code)) return false;
+    bool take = msg_gesture(MSG_TAKE) != NULL;
+    if (take && !play_gesture(MSG_TAKE)) {   // tapped while he took it out: the message waits for another time
+        if (s_story_tapped) { play(&s_loops[s_key], false); return true; }
+    }
+    if (!play_msg_file(code)) { play(&s_loops[s_key], false); return false; }
     msg_mark_seen(code);
-    if (!s_story_tapped && !g_sleep && !net_session_active() && !net_open_message(code, name))
-        ESP_LOGW(TAG, "video message seen offline: no answer");
+    if (s_story_tapped || g_sleep) { play(&s_loops[s_key], false); return true; }
+    // the reaction: Yeeti's messages make him smile more, Bobaar's boasting makes him laugh more
+    bool yeeti = code[0] == 'y', online = !net_session_active() && net_online() && msg_has_phone();
+    int r = esp_random() % 100;
+    int answer = online ? 50 : 0, smile = yeeti ? 30 : 10, laugh = yeeti ? 10 : 30;
+    if (!online) { smile += 25; laugh += 25; }
+    if (r < answer && net_open_message(code, name)) {   // he answers aloud, smartphone in hand (tel loop, then put down)
+        s_answering = g_phone = true;
+        s_send_t = esp_timer_get_time();
+        return true;
+    }
+    if (msg_gesture(MSG_PUT) && !play_gesture(MSG_PUT) && s_story_tapped) { play(&s_loops[s_key], false); return true; }
+    r -= answer;
+    int g = r < smile ? MSG_SMILE : r < smile + laugh ? MSG_LAUGH : -1;
+    ESP_LOGI(TAG, "video message reaction: %s", g == MSG_SMILE ? "smile" : g == MSG_LAUGH ? "laugh" : "none");
+    if (g >= 0) play_gesture(g);
+    play(&s_loops[s_key], false);
     return true;
 }
 
@@ -1047,19 +1082,63 @@ static bool phone_stop(void)
     return now - s_phone_t0 > (s_phone_spoke ? 120 : 25) * 1000000LL;
 }
 
+static bool gesture_stop(void)   // his smartphone coming out / going away under his voice: a tap ends it
+{
+    ui_tap_t t;
+    return ui_get_tap(&t, 0) || g_sleep || g_ringing;
+}
+
 static void play_phone(void)
 {
     char base[48];
+    story_io_t io = {.fb = s_fb, .stride = FB_W, .size = LCD_W, .push = lcd_push, .stop = gesture_stop};
+    const char *take = msg_gesture(MSG_TAKE), *put = msg_gesture(MSG_PUT);
+    if (take && !s_answering) { msg_path(take, base, sizeof(base)); film_play(&io, base, FILM_KEEP_AUDIO); }   // he takes it out
     msg_path("tel", base, sizeof(base));
-    story_io_t io = {.fb = s_fb, .stride = FB_W, .size = LCD_W, .push = lcd_push, .stop = phone_stop};
+    io.stop = phone_stop;
     s_phone_t0 = s_phone_quiet = esp_timer_get_time();
     s_phone_spoke = false;
     ESP_LOGI(TAG, "smartphone: on");
     film_play(&io, base, FILM_LOOP | FILM_KEEP_AUDIO);
     ESP_LOGI(TAG, "smartphone: off");
+    io.stop = gesture_stop;
+    if (put && !g_sleep) { msg_path(put, base, sizeof(base)); film_play(&io, base, FILM_KEEP_AUDIO); }   // and puts it down
     g_phone = false;
     s_cur_cat = -2;
     play(&s_loops[s_key], false);
+}
+
+// Lapinou writes first: now and then (8:00 - 22:00) he records a video message to Yeeti or Bobaar on his
+// smartphone (the tel loop under his voice); sometimes a reply comes a while later (play_message), sometimes none.
+// Easy to change:
+#define SEND_DAY_PCT   50    // days when he writes first (one slot a day, at random)
+#define SEND_FROM_MIN  (8 * 60)
+#define SEND_TO_MIN    (21 * 60 + 30)
+#define REPLY_PCT      60    // he asks a question, so his friend answers (otherwise a remark: no reply)
+#define REPLY_MIN_MIN  10    // ... after 10 to 40 min (kept waiting while he is busy or asleep, not after 22:00)
+#define REPLY_MAX_MIN  40
+static char s_reply_kind, s_reply_code[8];
+static int64_t s_reply_at;
+
+static bool send_message(char kind)
+{
+    if (!msg_has_phone() || net_session_active() || s_sfx_on) return false;
+    // what he says decides the reply: a question his friend will answer (the reply film is chosen now, so the
+    // relay has him ask a question that film answers), or a simple remark that gets none
+    char code[4] = {'s', kind, 0}, reply[8] = "";
+    bool ask = (int)(esp_random() % 100) < REPLY_PCT && msg_pick_from(kind, reply, sizeof(reply));
+    if (!net_open_message(code, ask ? msg_name(reply) : "-")) return false;
+    ESP_LOGI(TAG, "he writes first to %s: %s", kind == 'y' ? "Yeeti" : "Bobaar", ask ? "a question" : "a remark, no reply");
+    s_sending = g_phone = true;
+    s_send_t = esp_timer_get_time();
+    s_reply_kind = 0;
+    if (ask) {
+        snprintf(s_reply_code, sizeof(s_reply_code), "%s", reply);
+        s_reply_kind = kind;
+        s_reply_at = s_send_t + (REPLY_MIN_MIN + esp_random() % (REPLY_MAX_MIN - REPLY_MIN_MIN + 1)) * 60000000LL;
+        ESP_LOGI(TAG, "%s's reply (%s) in %lld min", kind == 'y' ? "Yeeti" : "Bobaar", reply, (s_reply_at - s_send_t) / 60000000LL);
+    }
+    return true;
 }
 
 // "Power Off": screen, sound and Wi-Fi off, deep sleep until the top button is pressed (then a fresh start)
@@ -1600,8 +1679,16 @@ void app_main(void)
             }
         }
         if (g_phone) {   // he answers a message on his smartphone
-            if (net_session_active() && !g_sleep && msg_has_phone()) { play_phone(); continue; }
-            g_phone = false;
+            // (he writes first; or the old answer to a message, without the put-down film)
+            if (net_session_active() && !g_sleep && msg_has_phone() && (s_sending || s_answering)) {
+                bool sent = s_sending;
+                play_phone();
+                s_sending = s_answering = false;
+                if (sent) net_end_session("message sent");   // he has said "Sent!": no conversation after it
+                continue;
+            }
+            if (!((s_sending || s_answering) && !g_sleep && esp_timer_get_time() - s_send_t < 15000000LL))
+                g_phone = s_sending = s_answering = false;   // (the conversation opening)
         }
         {   // close the story book once the story has been told (quiet for 2.5 s)
             static int64_t quiet, asked;
@@ -1694,8 +1781,8 @@ void app_main(void)
         }
         {   // films from msg/: the special day's film, the weather now (in the morning, when it changes, and after
             // he has given the weather), and on two days in three a video message from Yeeti or Bobaar
-            static int day = -1, fete_min, wx_min, msg_min;
-            static bool msg_day;
+            static int day = -1, fete_min, wx_min, msg_min, send_min;
+            static bool msg_day, send_day;
             static char wx_last[12];
             static int64_t wx_last_t, film_t;
             time_t t = time(NULL);
@@ -1709,6 +1796,9 @@ void app_main(void)
                 wx_min = 8 * 60 + 30 + esp_random() % 120;    // 8:30 - 10:30
                 msg_min = 10 * 60 + esp_random() % 570;       // 10:00 - 19:30 (missed while asleep: until 20:30)
                 msg_day = esp_random() % 3 != 0;
+                send_min = SEND_FROM_MIN + esp_random() % (SEND_TO_MIN - SEND_FROM_MIN);
+                send_day = (int)(esp_random() % 100) < SEND_DAY_PCT;
+                s_reply_kind = 0;   // (a reply never waits for the next day)
             }
             int m = lt.tm_hour * 60 + lt.tm_min;
             bool idle = known && c == CAT_IDLE && s_cats == &s_flash_cats && !net_session_active() && !net_duo_busy() && !g_sleep &&
@@ -1721,6 +1811,8 @@ void app_main(void)
                 snprintf(req, sizeof(req), "%s", g_msg_req);
                 g_msg_req[0] = 0;
                 if (!strncmp(req, "ciel ", 5)) msg_set_weather(req + 5);
+                else if (!strncmp(req, "envoi ", 6)) { if (send_message(req[6])) { film_t = now; continue; } }
+                else if (!strcmp(req, "reponse")) { if (s_reply_kind) s_reply_at = now; }
                 else if (!strncmp(req, "film ", 5)) { if (play_film(req + 5)) continue; }
                 else if (req[3] == ' ' ? play_message(req + 4) : (msg_pick(pick, sizeof(pick)) && play_message(pick))) { film_t = now; continue; }
             } else if (idle && known) {
@@ -1751,6 +1843,14 @@ void app_main(void)
                     msg_today_add("msg_n", &lt);
                     film_t = now;
                     if (play_message(pick)) continue;
+                } else if (s_reply_kind && now >= s_reply_at && m < 22 * 60 && net_online()) {   // his friend answers
+                    s_reply_kind = 0;
+                    film_t = now;
+                    if (play_message(s_reply_code)) continue;
+                } else if (gap && send_day && m >= send_min && m < 22 * 60 && net_online() && msg_has_phone() &&
+                           !msg_today("send_n", &lt)) {   // he writes first
+                    msg_today_add("send_n", &lt);
+                    if (send_message(esp_random() % 2 ? 'y' : 'b')) { film_t = now; continue; }
                 }
             }
         }

@@ -38,9 +38,9 @@ int batt_mv(void), batt_pct(void), batt_ma(void);   // main.c (BQ27220 gauge)
 #include "net.h"
 #include "board.h"
 #if defined(BOARD_06)
-#define FW_HELLO "3.7-06"
+#define FW_HELLO "3.8-06"
 #else
-#define FW_HELLO "3.7"
+#define FW_HELLO "3.8"
 #endif
 #include "tools.h"
 
@@ -987,6 +987,7 @@ void net_wake(void)
 
 bool net_session_active(void) { return s_session; }
 bool net_online(void) { return s_ws_up && !s_wifi_off; }
+void net_end_session(const char *why) { if (s_session) session_close(why); }
 bool net_open_message(const char *code, const char *name)
 {
     if (s_session || !net_online()) return false;
@@ -1279,7 +1280,8 @@ static void console_task(void *arg)
             else if (strstr(line, "chif")) g_watch_style = 0;
             if (g_watch) g_wake_req = true; else g_watch_req = true;
             ESP_LOGI(TAG, "usb: watch mode %s", g_watch ? "off" : "on");
-        } else if ((n >= 3 && !strncmp(line, "msg", 3)) || (n > 5 && !strncmp(line, "film ", 5)) || (n > 5 && !strncmp(line, "ciel ", 5))) {
+        } else if ((n >= 3 && !strncmp(line, "msg", 3)) || (n > 5 && !strncmp(line, "film ", 5)) || (n > 5 && !strncmp(line, "ciel ", 5)) ||
+                   (n > 6 && !strncmp(line, "envoi ", 6)) || (n == 7 && !strncmp(line, "reponse", 7))) {
             snprintf(g_msg_req, sizeof(g_msg_req), "%.31s", line);   // test: a video message now, a film, the weather
             ESP_LOGI(TAG, "usb: %s", line);
         } else if (n == 5 && !strncmp(line, "conte", 5)) {

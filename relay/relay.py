@@ -22,6 +22,8 @@ Watch <-> relay protocol (WebSocket /ws):
                    {"type":"weather","sky":"pluie"|"neige"|"soleil"|"orage"|"nuages"|"nuit"} / {"type":"days","birthday":"MM-DD"}
                                                           # to a watch whose hello has "msg":1 (its films, see message_prompt)
     watch -> relay {"type":"open","msg":"y03 yeeti-serre"}  # a video message was shown: Lapinou comments on it and answers
+    watch -> relay {"type":"open","msg":"sb bobaar-plage"}  # Lapinou writes first to Bobaar (sy: Yeeti), asking a question
+                                                             # that film (his reply, later) answers; "sb -": a remark, no reply
     watch -> relay {"type":"tool_result","id":...,"result":...,"is_error":false}
 Client tools web_search and get_news are answered by the relay itself (Tavily, then Brave, then Exa).
 Client tools (set_volume, go_to_sleep, get_time, set_timer, set_alarm, list_timers, cancel_timers) are
@@ -761,7 +763,8 @@ class Session:
             self.muted = False
             about = message_prompt(m.get("msg")) if m.get("msg") else None
             if about:   # a video message was just shown: no greeting, he comments on it and answers it
-                log.info("video message %s: the agent comments on it", m.get("msg"))
+                log.info("video message %s: %s", m.get("msg"),
+                         "he writes first" if str(m.get("msg")).startswith("s") else "the agent comments on it")
                 self.turn_audio, self.turn_chars, self.last_audio_t, self.end_sent = 0.0, 0, 0.0, False
                 await self.open_conversation(first_message="")
                 if self.el is not None:
@@ -2188,10 +2191,41 @@ MESSAGES[("b", "haltere")] = MESSAGES[("b", "muscle")]
 MESSAGES[("b", "gateau")] = MESSAGES[("b", "chef")]
 
 
+def send_prompt(kind, reply="-"):
+    """Lapinou writes first to Yeeti or Bobaar (the watch shows him filming himself on his smartphone). reply is the
+    name of the film that will answer him later, or "-": then a simple remark, which gets no reply"""
+    who, en = mem_user(), mem_lang() == "en"
+    sender = "Yeeti" if kind == "y" else "Bobaar"
+    desc = None
+    if reply and reply != "-":
+        desc = next((v for (k, w), v in MESSAGES.items() if k == kind and w in reply.lower()), (reply.replace("-", " "),) * 2)
+    if en:
+        tone = ("Yeeti is your dear friend, calm, elegant and very cultured" if kind == "y" else
+                "Bobaar, the green bear, is your show-off friend who always embellishes everything; tease him fondly")
+        what = (f"end with one question that {'her' if kind == 'y' else 'his'} reply will answer: it will show {desc[1]}. "
+                "Ask it naturally, in your own words, without telling what the answer is" if desc else
+                "share one funny discovery or remark of yours (your own idea, every time a new one), with no question at all")
+        return (f"[System] You feel like sending a video message to {sender}, first; your smartphone is already filming "
+                f"(do not call telephone). Say one short sentence to {who} (that you're sending {sender} a little hello), "
+                f"then talk to {sender} directly, two or three lively sentences, and {what} ({tone}). End with \"Sent!\" "
+                "and nothing else.")
+    tone = ("Yeeti est ton amie chère, calme, élégante et très cultivée" if kind == "y" else
+            "Bobaar, l'ours vert, est ton copain frimeur qui enjolive toujours tout ; taquine-le avec tendresse")
+    what = (f"termine par une question à laquelle sa réponse répondra : elle montrera {desc[0]}. Pose-la "
+            "naturellement, avec tes mots, sans dire la réponse" if desc else
+            "partage une découverte ou une remarque amusante à toi (ton idée, une nouvelle à chaque fois), sans aucune question")
+    return (f"[Système] Tu as envie d'envoyer le premier un message vidéo à {sender} ; ton smartphone filme déjà (n'appelle "
+            f"pas telephone). Dis une courte phrase à {who} (que tu envoies un petit coucou à {sender}), puis parle "
+            f"directement à {sender}, deux ou trois phrases vivantes, et {what} ({tone}). Termine par « Envoyé ! » et "
+            "rien d'autre.")
+
+
 def message_prompt(spec):
     """The watch opened a conversation after showing a video message ("y03 yeeti-serre"): what the agent is told"""
     code, _, name = str(spec).partition(" ")
     kind = code[:1]
+    if kind == "s" and code[1:2] in ("y", "b"):   # "sy envoi": he writes first, filming himself on his smartphone
+        return send_prompt(code[1], name)
     if kind not in ("y", "b"):
         return None
     desc = next((v for (k, w), v in MESSAGES.items() if k == kind and w in name.lower()), None)
@@ -2205,8 +2239,9 @@ def message_prompt(spec):
                 "Bobaar, the green bear, is your show-off friend who always embellishes reality to make you jealous: first "
                 "pretend to be a little jealous, then point out the detail that gives him away and laugh about it kindly")
         return (f"[System] A video message from {sender} just arrived on your smartphone and you watched it with {who} on "
-                f"your screen (the film has no words): {desc[1]}. First react aloud for {who}, in two or three lively "
-                f"sentences ({mood}). Then call telephone with actif=true and answer {sender} as in a video message: talk to "
+                f"your screen (the film has no words): {desc[1]}. Your smartphone is still in your hand and films your answer. First react aloud for {who}, "
+                f"in one or two lively sentences ({mood}). Then answer {sender} as in a video message (do not call "
+                f"telephone, the watch shows it): talk to "
                 f"{'her' if kind == 'y' else 'him'} directly, three or four sentences, with a question or a little story of "
                 f"yours{'' if kind == 'y' else ', teasing him fondly'}. End with one short sentence to {who} "
                 "(\"There, sent!\"), and ask if they want to add something.")
@@ -2214,9 +2249,10 @@ def message_prompt(spec):
             "qu'elle a vu" if kind == "y" else
             "Bobaar, l'ours vert, est ton copain frimeur qui enjolive toujours la réalité pour te rendre jaloux : fais d'abord "
             "mine d'être un peu jaloux, puis remarque le détail qui le trahit et amuse-t'en gentiment")
-    return (f"[Système] Un message vidéo de {sender} vient d'arriver sur ton smartphone et tu l'as regardé avec {who} sur ton "
-            f"écran (le film n'a pas de paroles) : {desc[0]}. Réagis d'abord à voix haute pour {who}, en deux ou trois phrases "
-            f"vivantes ({mood}). Ensuite, appelle telephone avec actif=true et réponds à {sender} comme dans un message vidéo : "
+    return (f"[Système] Un message vidéo de {sender} vient d'arriver sur ton smartphone, tu l'as regardé avec {who} sur ton "
+            f"écran (le film n'a pas de paroles) : {desc[0]}. Ton smartphone est encore dans ta main et filme ta réponse. Réagis d'abord à voix haute pour "
+            f"{who}, en une ou deux phrases vivantes ({mood}). Ensuite, réponds à {sender} comme dans un message vidéo (n'appelle "
+            f"pas telephone, la montre le montre elle-même) : "
             f"parle-lui directement, trois ou quatre phrases, avec une question ou une petite anecdote à toi"
             f"{'' if kind == 'y' else ', en le taquinant avec tendresse'}. Termine par une courte phrase à {who} "
             "(« Et voilà, envoyé ! ») et demande s'il veut ajouter quelque chose.")

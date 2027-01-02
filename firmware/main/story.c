@@ -218,7 +218,7 @@ bool film_play(const story_io_t *io, const char *base, int flags)
         }
         int next = d.want + 1;   // after the frame just decoded (shown or not)
         // late: catch up with the sound (a silent loop has no clock to keep: every frame, as fast as it can)
-        if (next < target && !(flags & FILM_LOOP)) { skipped += target - next; next = target; }
+        if (next < target && !(flags & (FILM_LOOP | FILM_KEEP_AUDIO))) { skipped += target - next; next = target; }
         if (next >= d.n && (flags & FILM_LOOP)) {   // a loop: again from the first frame, on a fresh clock
             next = 0; t0 = esp_timer_get_time();
         }
