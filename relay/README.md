@@ -1,123 +1,123 @@
-# Relais de Lapinoo
+# Lapinoo relay
 
-Relie la montre à un agent conversationnel ElevenLabs dont le cerveau est un LLM (Claude Sonnet par défaut). Le
-relais tourne dans Docker sur une machine toujours allumée (un NAS, un mini-PC…), écoute sur le port 8780 et garde
-toutes les clés : la montre ne connaît que l'adresse du relais et un jeton d'appareil.
+Connects the watch to an ElevenLabs conversational agent whose brain is an LLM (Claude Sonnet by default). The relay
+runs in Docker on an always-on machine (a NAS, a mini-PC…), listens on port 8780 and keeps all the keys: the watch
+only knows the relay's address and a device token.
 
 ```
-montre ──wss──▶ tunnel / reverse proxy ──▶ relais (Docker, :8780) ──▶ agent ElevenLabs (STT, LLM, TTS)
+watch ──wss──▶ tunnel / reverse proxy ──▶ relay (Docker, :8780) ──▶ ElevenLabs agent (STT, LLM, TTS)
                                               │
-                                              ├─ recherche web (Tavily, Brave ou Exa)
-                                              ├─ emails (Himalaya, IMAP/SMTP), agenda et contacts iCloud (CalDAV/CardDAV)
-                                              ├─ mémoire de Lapinou (data/memoire.json)
-                                              └─ cadres Zoetrope sur le réseau local (SSH, optionnel)
+                                              ├─ web search (Tavily, Brave or Exa)
+                                              ├─ emails (Himalaya, IMAP/SMTP), iCloud calendar and contacts (CalDAV/CardDAV)
+                                              ├─ Lapinou's memory (data/memoire.json)
+                                              └─ Zoetrope frames on the local network (SSH, optional)
 ```
 
 ## Installation
 
-1. Copie ce dossier sur le serveur, puis `cp .env.example .env`. Remplis au moins `ELEVENLABS_API_KEY` et
-   `OWNER_NAME` (le prénom de la personne avec qui Lapinou vit).
-2. Crée l'agent : `python3 setup_agent.py`. Le script crée un agent en français, PCM 16 kHz en entrée et en sortie,
-   et écrit `ELEVENLABS_AGENT_ID` et un `DEVICE_TOKEN` aléatoire dans `.env`, sans afficher de secret.
-   `python3 setup_agent.py --list` affiche les voix et les LLM disponibles.
-3. Démarre le relais : `docker compose up -d --build`. Vérifie avec `curl http://localhost:8780/health`.
-4. Donne à l'agent ses outils et ses règles (jeux, histoires, météo, emails…) :
-   `docker exec -i claude-avatar-relay python - < ../tools/agent_tools.py`. Relance-le après chaque changement de
-   `OWNER_NAME`, `HOME_CITY` ou `ZOETROPES`.
-5. Rends le relais joignable par la montre en `wss://` : un tunnel (Cloudflare Tunnel, Tailscale Funnel…) ou un
-   reverse proxy avec un certificat, vers `http://localhost:8780`. Sur le réseau local seul, `ws://<ip>:8780/ws`
-   suffit.
+1. Copy this folder to the server, then `cp .env.example .env`. Fill in at least `ELEVENLABS_API_KEY` and
+   `OWNER_NAME` (the first name of the person Lapinou lives with).
+2. Create the agent: `python3 setup_agent.py`. The script creates a French-speaking agent, 16 kHz PCM in and out,
+   and writes `ELEVENLABS_AGENT_ID` and a random `DEVICE_TOKEN` into `.env`, without printing any secret.
+   `python3 setup_agent.py --list` shows the available voices and LLMs.
+3. Start the relay: `docker compose up -d --build`. Check with `curl http://localhost:8780/health`.
+4. Give the agent its tools and rules (games, stories, weather, emails…):
+   `docker exec -i claude-avatar-relay python - < ../tools/agent_tools.py`. Run it again after every change of
+   `OWNER_NAME`, `HOME_CITY` or `ZOETROPES`.
+5. Make the relay reachable by the watch over `wss://`: a tunnel (Cloudflare Tunnel, Tailscale Funnel…) or a reverse
+   proxy with a certificate, to `http://localhost:8780`. On the local network only, `ws://<ip>:8780/ws` is enough.
 
-Le relais refuse toute connexion sans l'en-tête `X-Device-Token` égal à `DEVICE_TOKEN`. Derrière Cloudflare Access,
-la montre envoie aussi `CF-Access-Client-Id` et `CF-Access-Client-Secret` (jeton de service), vérifiés par Cloudflare.
+The relay refuses any connection without an `X-Device-Token` header equal to `DEVICE_TOKEN`. Behind Cloudflare
+Access, the watch also sends `CF-Access-Client-Id` and `CF-Access-Client-Secret` (service token), checked by
+Cloudflare.
 
-## Plusieurs montres, plusieurs personnages
+## Several watches, several characters
 
-Un même relais peut servir plusieurs montres, chacune avec son personnage : Lapinou (par défaut) et Yeeti sont décrits
-dans `relay.py` (accueils, phrase de `mes_capacites`). Le relais lit le hello de la montre avant d'ouvrir la conversation
-et choisit le personnage d'après son firmware (`PERSONA_BY_FW=avatar-fw=yeeti`) ou d'après `?persona=` dans l'adresse
-de la montre. Chaque personnage a son propre agent ElevenLabs (`ELEVENLABS_AGENT_ID_YEETI`, sa voix et son prompt) ;
-la mémoire des personnes est commune. Une variable `.env` ajoutée demande `docker compose up -d`, pas un simple restart.
+One relay can serve several watches, each with its own character: Lapinou (the default) and Yeeti are described in
+`relay.py` (greetings, the `mes_capacites` sentence). The relay reads the watch's hello before opening the
+conversation and picks the character from its firmware (`PERSONA_BY_FW=avatar-fw=yeeti`) or from `?persona=` in the
+watch's address. Each character has its own ElevenLabs agent (`ELEVENLABS_AGENT_ID_YEETI`, its voice and its
+prompt); the memory about people is shared. A new `.env` variable needs `docker compose up -d`, not just a restart.
 
-`relay.py` est monté en lecture seule dans le conteneur : après une modification, `docker restart claude-avatar-relay`
-suffit, sans reconstruire l'image.
+`relay.py` is mounted read-only in the container: after a change, `docker restart claude-avatar-relay` is enough,
+without rebuilding the image.
 
-## Deux personnages ensemble (mode duo)
+## Two characters together (duo mode)
 
-Avec deux montres (Lapinou sur la 1.85B, Yeeti sur la 1.43C), les deux personnages peuvent se parler. Rien ne change
-avec une seule montre : le mode duo ne démarre que si les deux sont réveillés et qu'on le leur demande
-(« parlez ensemble »), et « taisez-vous » l'arrête. Il demande des firmwares qui gardent leur liaison avec le relais
-pendant l'éveil (hello `"presence":1`) et les deux outils `duo` et `message_pour` sur les agents :
+With two watches (Lapinou on the 1.85B, Yeeti on the 1.43C), the two characters can talk to each other. Nothing
+changes with a single watch: duo mode only starts when both are awake and you ask them ("talk together"), and
+"be quiet" stops it. It needs firmwares that keep their link to the relay while awake (hello `"presence":1`) and the
+two tools `duo` and `message_pour` on the agents:
 
 ```bash
-docker exec -i claude-avatar-relay python - < ../tools/duo_tools.py     # --remove pour les retirer
+docker exec -i claude-avatar-relay python - < ../tools/duo_tools.py     # --remove to take them off
 ```
 
-- **Proches ou loin.** Au démarrage, un personnage parle à voix haute pendant que le micro de l'autre montre mesure
-  ce qu'il entend (seulement le volume, jamais le son). Entendu : ils sont dans la même pièce. Pas entendu après
-  deux essais : ils sont loin et ne communiquent plus que par le relais.
-- **Messages.** « Dis à Yeeti qu'on doit passer à table » : Yeeti le dit sur sa montre, là où elle est. Un personnage
-  endormi depuis moins de 3 minutes (sa montre garde le Wi-Fi ce temps-là) est réveillé, sauf la nuit (22 h à 8 h,
-  `DUO_NIGHT`). Sinon le message attend son réveil (12 h au plus, `DUO_MSG_KEEP_H`), et le personnage qui l'a reçu
-  dit tout de suite qu'il n'est pas remis.
-- **Tour de parole.** Le relais dit lui-même chaque réplique avec la voix du personnage (synthèse ElevenLabs, voix lue
-  sur son agent) et attend que la montre ait fini de la jouer (`played`) avant la suivante.
-- **Théâtre (dans la même pièce).** « Racontez-moi une histoire tous les deux », « faites-moi un quiz », une devinette,
-  une énigme, un débat, des blagues, le bulletin du jour, des nouvelles, une anecdote, des mots gentils : le relais fait
-  écrire la scène par un agent texte ElevenLabs (le « scénariste », qui vérifie les faits sur le web), puis la fait jouer
-  réplique par réplique. Lapinou ajoute ses gestes (hochet, moue, numéros). Quand la scène pose une question, on y
-  répond en appuyant sur le bouton d'une des deux montres ; la scène reprend selon la réponse (15 min au plus,
-  `DUO_ANSWER_MIN`). Le scénariste se crée une fois, et son id va dans `.env` (`ELEVENLABS_AGENT_ID_DUO`) :
+- **Near or far.** At startup, one character speaks out loud while the other watch's mic measures what it hears
+  (only the loudness, never the sound). Heard: they are in the same room. Not heard after two tries: they are far
+  apart and only communicate through the relay.
+- **Messages.** "Tell Yeeti it's time for dinner": Yeeti says it on her watch, wherever it is. A character asleep for
+  less than 3 minutes (its watch keeps the Wi-Fi that long) is woken up, except at night (10 pm to 8 am,
+  `DUO_NIGHT`). Otherwise the message waits for them to wake up (12 h at most, `DUO_MSG_KEEP_H`), and the character
+  who took it says right away that it was not delivered.
+- **Taking turns.** The relay speaks each line itself in the character's voice (ElevenLabs synthesis, voice read from
+  its agent) and waits until the watch has finished playing it (`played`) before the next one.
+- **Theatre (in the same room).** "Tell me a story, both of you", "give me a quiz", a riddle, a puzzle, a debate,
+  jokes, the daily bulletin, news, a fun fact, kind words: the relay has the scene written by an ElevenLabs text agent
+  (the "writer", who checks facts on the web), then has it played line by line. Lapinou adds his gestures (nod, pout,
+  acts). When the scene asks a question, you answer by pressing the button of either watch; the scene goes on
+  according to the answer (15 min at most, `DUO_ANSWER_MIN`). The writer is created once, and its id goes into
+  `.env` (`ELEVENLABS_AGENT_ID_DUO`):
 
   ```bash
   docker exec -i claude-avatar-relay python - --writer < ../tools/duo_tools.py
   ```
-- **L'utilisateur d'abord.** Un appui sur le bouton d'une montre arrête le duo et ouvre une conversation normale.
-- L'état (actif, proches ou loin, messages en attente) est dans `data/duo.json`.
-- `../tools/duo_sim.py` simule les deux montres pour essayer sans matériel.
+- **The user first.** A press on a watch's button stops the duo and opens a normal conversation.
+- The state (active, near or far, pending messages) is in `data/duo.json`.
+- `../tools/duo_sim.py` simulates both watches to try it without hardware.
 
-## Tester sans la montre
+## Testing without the watch
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install aiohttp sounddevice
-.venv/bin/python talk.py                         # RELAY_URL de .env
-.venv/bin/python talk.py ws://<ip>:8780/ws       # directement sur le réseau local
+.venv/bin/python talk.py                         # RELAY_URL from .env
+.venv/bin/python talk.py ws://<ip>:8780/ws       # directly on the local network
 ```
 
-Le chemin est celui de la montre (jeton, relais, agent). Le micro est coupé pendant que Lapinou parle : un casque
-évite l'écho.
+The path is the watch's (token, relay, agent). The mic is muted while Lapinou speaks: headphones avoid the echo.
 
-## Protocole montre ⇄ relais (`/ws`)
+## Watch ⇄ relay protocol (`/ws`)
 
-- En-têtes : `X-Device-Token`, et `CF-Access-Client-Id` / `CF-Access-Client-Secret` derrière Cloudflare Access.
-- Trames binaires : parole 16 kHz mono. La montre Lapinoo (hello `"codec":"adpcm"`) utilise l'IMA ADPCM, 4 fois plus léger,
-  dans les deux sens, et envoie chaque phrase entière en un seul message. Sinon PCM16 LE en trames de 20 ms (640 octets).
-- Le relais envoie `{"type":"audio_end"}` quand toute la réponse est arrivée : la montre la garde jusque-là, puis la joue d'un trait.
-- Du relais vers la montre (JSON) : `state` (`listening` | `thinking` | `speaking`), `interrupt` (vider le tampon de
-  lecture), `user_text`, `agent_text`, `activity` (`read` | `act` | `zoe`), `tool` (outil exécuté par la montre),
+- Headers: `X-Device-Token`, and `CF-Access-Client-Id` / `CF-Access-Client-Secret` behind Cloudflare Access.
+- Binary frames: 16 kHz mono speech. The Lapinoo watch (hello `"codec":"adpcm"`) uses IMA ADPCM, 4 times lighter,
+  both ways, and sends each whole sentence in a single message. Otherwise PCM16 LE in 20 ms frames (640 bytes).
+- The relay sends `{"type":"audio_end"}` when the whole answer has arrived: the watch holds it until then, then plays
+  it in one go.
+- From the relay to the watch (JSON): `state` (`listening` | `thinking` | `speaking`), `interrupt` (empty the
+  playback buffer), `user_text`, `agent_text`, `activity` (`read` | `act` | `zoe`), `tool` (tool run by the watch),
   `ready`, `error`.
-- De la montre vers le relais (JSON) : `hello`, `text` (message tapé), `tool_result`, `sleep` / `wake`.
-- Liaison de présence (hello `"presence":1`, `"asleep":0|1`) : le relais n'ouvre pas de conversation à la connexion.
-  Montre → relais : `open` / `close` (le bouton), `asleep` / `awake`, `played` (haut-parleur vide depuis 400 ms),
-  `heard` (`rms` : un volume par 20 ms). Relais → montre : `wake`, `listen` (`ms` au plus) / `listen_stop`, `end`
-  (fin de la conversation, la liaison reste).
+- From the watch to the relay (JSON): `hello`, `text` (typed message), `tool_result`, `sleep` / `wake`.
+- Presence link (hello `"presence":1`, `"asleep":0|1`): the relay does not open a conversation on connection.
+  Watch → relay: `open` / `close` (the button), `asleep` / `awake`, `played` (speaker empty for 400 ms), `heard`
+  (`rms`: one loudness value per 20 ms). Relay → watch: `wake`, `listen` (`ms` at most) / `listen_stop`, `end` (end
+  of the conversation, the link stays).
 
-## Mémoire et compagnon
+## Memory and companionship
 
-- Lapinou retient qui lui parle et quelques dizaines d'infos par personne (outils `memoriser`, `oublier`,
-  `souvenirs`, `changer_utilisateur`, `langue`) dans `data/memoire.json`, un fichier lisible et modifiable à la main.
-- Il parle français ou anglais selon la personne, et retient sa langue.
-- La première phrase varie selon le temps écoulé depuis la dernière discussion. Après une longue pause, il vérifie
-  qui l'a réveillé ; si c'est `OWNER_NAME`, il reçoit le prochain rendez-vous et le dernier email pour en parler.
-  `VARIED_GREETING=0` garde la phrase fixe de l'agent.
-- L'agent doit autoriser le remplacement de la première phrase et de la langue (`agent_tools.py` l'active).
-- Heure des montres : à une montre dont le hello contient `"clock":1`, le relais envoie
-  `{"type":"clock","epoch":…,"zone":"Europe/Paris","tz":"CET-1CEST,M3.5.0,M10.5.0/3"}`. Le fuseau est celui de la
-  personne qui parle : sa clé `fuseau`, sinon sa `ville` cherchée une fois dans le géocodeur Open-Meteo (sans clé),
-  sinon `TIMEZONE`. L'outil `fuseau(ville)` de l'agent le règle et remet la montre à l'heure.
+- Lapinou remembers who is talking to him and a few dozen facts per person (tools `memoriser`, `oublier`,
+  `souvenirs`, `changer_utilisateur`, `langue`) in `data/memoire.json`, a file you can read and edit by hand.
+- He speaks French or English depending on the person, and remembers their language.
+- The first sentence varies with the time since the last chat. After a long pause, he checks who woke him up; if it
+  is `OWNER_NAME`, he gets the next appointment and the latest email to talk about them. `VARIED_GREETING=0` keeps
+  the agent's fixed sentence.
+- The agent must allow overriding the first sentence and the language (`agent_tools.py` turns this on).
+- Watch time: to a watch whose hello contains `"clock":1`, the relay sends
+  `{"type":"clock","epoch":…,"zone":"Europe/Paris","tz":"CET-1CEST,M3.5.0,M10.5.0/3"}`. The time zone is that of the
+  person talking: their `fuseau` key, otherwise their `ville` looked up once in the Open-Meteo geocoder (no key
+  needed), otherwise `TIMEZONE`. The agent's `fuseau(ville)` tool sets it and puts the watch back on time.
 
-## Cadres Zoetrope (optionnel)
+## Zoetrope frames (optional)
 
-Avec `ZOETROPES=nom=ip,…` dans `.env`, Lapinou pilote des cadres photo Zoetrope par SSH (utilisateur `admin`) : il
-dépose une commande JSON dans leur file d'attente. Mets une clé dédiée dans `data/ssh/zoe_ed25519`, sa clé publique
-dans les `authorized_keys` des cadres, et leurs clés d'hôte dans `data/ssh/known_hosts`.
+With `ZOETROPES=name=ip,…` in `.env`, Lapinou drives Zoetrope photo frames over SSH (user `admin`): he drops a JSON
+command into their queue. Put a dedicated key in `data/ssh/zoe_ed25519`, its public key in the frames'
+`authorized_keys`, and their host keys in `data/ssh/known_hosts`.
