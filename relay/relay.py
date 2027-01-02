@@ -19,6 +19,11 @@ Watch <-> relay protocol (WebSocket /ws):
                    {"type":"ready","conversation_id":...} / {"type":"error","message":...}
                    {"type":"tool","id":...,"name":...,"params":{...}}  # ElevenLabs client tool, run by the watch
                    {"type":"end"}                         # session over (e.g. end_call): do not reconnect
+                   {"type":"weather","sky":"pluie"|"neige"|"soleil"|"orage"|"nuages"|"nuit"} / {"type":"days","birthday":"MM-DD"}
+                                                          # to a watch whose hello has "msg":1 (its films, see message_prompt)
+    watch -> relay {"type":"open","msg":"y03 yeeti-serre"}  # a video message was shown: Lapinou comments on it and answers
+    watch -> relay {"type":"open","msg":"sb bobaar-plage"}  # Lapinou writes first to Bobaar (sy: Yeeti), asking a question
+                                                             # that film (his reply, later) answers; "sb -": a remark, no reply
     watch -> relay {"type":"tool_result","id":...,"result":...,"is_error":false}
 Client tools web_search and get_news are answered by the relay itself (Tavily, then Brave, then Exa).
 Client tools (set_volume, go_to_sleep, get_time, set_timer, set_alarm, list_timers, cancel_timers) are
@@ -250,6 +255,20 @@ class Session:
             if self.parked_at is not None and obj.get("type") not in ("state", "ready", "interrupt"):
                 self.held.append(obj)
 
+    async def film_info(self):
+        """to a watch with films on its card (hello "msg":1): the user's birthday, and the weather now, every 30 min"""
+        try:
+            await self.to_watch(days_msg())
+            while not self.dev.closed:
+                w = await weather_msg()
+                if w:
+                    await self.to_watch(w)
+                await asyncio.sleep(1800)
+        except Exception as e:   # noqa: BLE001
+            log.warning("film info stopped: %r", e)
+        finally:
+            self.wx_task = None
+
     async def set_state(self, v):
         if self.state != v and not self.dev.closed:
             self.state = v
@@ -431,6 +450,8 @@ class Session:
                             except Exception as e:   # noqa: BLE001
                                 log.warning("clock not sent: %r", e)
                         asyncio.create_task(_clock())
+                    if m.get("msg") and not getattr(self, "wx_task", None):   # films on its card: the weather, the birthday
+                        self.wx_task = asyncio.create_task(self.film_info())
                     if m.get("presence"):   # (again after a resume: the link is a new one)
                         self.presence = True
                         self.converse = bool(m.get("converse"))   # the relay can open its microphone for an answer
@@ -740,6 +761,15 @@ class Session:
                 await DUO.one_at_a_time(self)
             self.sleeping = self.asleep = False
             self.muted = False
+            about = message_prompt(m.get("msg")) if m.get("msg") else None
+            if about:   # a video message was just shown: no greeting, he comments on it and answers it
+                log.info("video message %s: %s", m.get("msg"),
+                         "he writes first" if str(m.get("msg")).startswith("s") else "the agent comments on it")
+                self.turn_audio, self.turn_chars, self.last_audio_t, self.end_sent = 0.0, 0, 0.0, False
+                await self.open_conversation(first_message="")
+                if self.el is not None:
+                    await self.el.send_json({"type": "user_message", "text": about})
+                return
             # a scene waits for his answer: no greeting, the agent listens and hands it on
             await self.open_conversation(first_message="" if by_duo or (DUO.awaiting() and in_duo(self.persona)) else None)
         elif t == "close":
@@ -2027,6 +2057,205 @@ async def user_zone():
 async def clock_msg():
     z = await user_zone()
     return {"type": "clock", "epoch": int(time.time()), "zone": z or "", "tz": posix_tz(z) if z else ""}
+
+
+# ---- films from the watch's card (lapinoo/msg/, firmware msg.c): the weather now where the user lives, the user's
+# birthday, and the video messages from Yeeti and Bobaar that Lapinou comments on and answers
+_GEO, _WX = {}, {}
+
+
+async def _geo(city):
+    key = city.lower()
+    if key not in _GEO:
+        async with _session().get("https://geocoding-api.open-meteo.com/v1/search",
+                                  params={"name": city, "count": 1, "language": "fr", "format": "json"}) as r:
+            res = (await r.json(content_type=None)).get("results") or []
+        _GEO[key] = (res[0]["latitude"], res[0]["longitude"]) if res else None
+    return _GEO[key]
+
+
+def sky_of(code, is_day):
+    """Open-Meteo (WMO) weather code -> the word of the watch's weather films"""
+    if code >= 95:
+        return "orage"
+    if 71 <= code <= 77 or code in (85, 86):
+        return "neige"
+    if 51 <= code <= 67 or 80 <= code <= 82:
+        return "pluie"
+    if code <= 1:
+        return "soleil" if is_day else "nuit"
+    return "nuages"
+
+
+async def weather_msg():
+    """{"type":"weather","sky":...} for the current user's city (profile "ville", else HOME_CITY), None if unknown"""
+    city = str(_profile()[1].get("ville") or env("HOME_CITY", "")).strip()
+    if not city:
+        return None
+    hit = _WX.get(city.lower())
+    if hit and time.time() - hit[0] < 900:
+        return hit[1]
+    try:
+        ll = await _geo(city)
+        if not ll:
+            return None
+        async with _session().get("https://api.open-meteo.com/v1/forecast",
+                                  params={"latitude": ll[0], "longitude": ll[1], "current": "weather_code,is_day"}) as r:
+            cur = (await r.json(content_type=None)).get("current") or {}
+        msg = {"type": "weather", "sky": sky_of(int(cur.get("weather_code", 3)), bool(cur.get("is_day", 1)))}
+    except Exception as e:   # noqa: BLE001 - offline: no film, try again later
+        log.warning("weather of %s not found: %r", city, e)
+        return None
+    _WX[city.lower()] = (time.time(), msg)
+    return msg
+
+
+_MONTHS = {"janv": 1, "jan": 1, "fev": 2, "fév": 2, "feb": 2, "mars": 3, "mar": 3, "avr": 4, "apr": 4, "mai": 5, "may": 5,
+           "juin": 6, "jun": 6, "juil": 7, "jul": 7, "aou": 8, "aoû": 8, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12, "déc": 12}
+
+
+def birthday_of(v):
+    """'14 mars', '14/03/1980', '1980-03-14', 'March 14' -> 'MM-DD', '' if it cannot be read"""
+    v = str(v or "").lower().replace("1er", "1")
+    m = re.search(r"(\d{4})-(\d{1,2})-(\d{1,2})", v)
+    if m:
+        mo, d = int(m[2]), int(m[3])
+    elif (m := re.search(r"(\d{1,2})[/.-](\d{1,2})", v)):
+        d, mo = int(m[1]), int(m[2])
+    else:
+        mo = next((n for k, n in _MONTHS.items() if re.search(r"\b" + k, v)), 0)
+        m = re.search(r"\b(\d{1,2})\b", v)
+        d = int(m[1]) if m else 0
+    return f"{mo:02d}-{d:02d}" if 1 <= mo <= 12 and 1 <= d <= 31 else ""
+
+
+def days_msg():
+    prof = _profile()[1]
+    v = next((prof[k] for k in ("anniversaire", "date de naissance", "naissance", "birthday") if prof.get(k)), "")
+    return {"type": "days", "birthday": birthday_of(v)}
+
+
+# what each video message shows (the films have no words): key = sender letter + a word of the film's name
+MESSAGES = {
+    ("y", "biblioth"): ("depuis une grande bibliothèque, elle te montre un gros livre sur les carottes qu'elle a trouvé pour toi, "
+                        "met un doigt sur la bouche à cause du bibliothécaire, pouffe et te fait au revoir",
+                        "from a grand old library, she shows you a thick book about carrots she found for you, puts a finger to "
+                        "her lips because of the librarian, giggles and waves goodbye"),
+    ("y", "opera"): ("depuis une loge de velours rouge à l'opéra, elle mime une soprano la main sur le cœur, puis les lumières "
+                     "baissent, elle s'émerveille et t'envoie un bisou", "from a red velvet box at the opera, she mimes a "
+                     "soprano with a hand on her heart, then the lights dim, she gasps and blows you a kiss"),
+    ("y", "serre"): ("dans une serre pleine de plantes tropicales, un papillon se pose sur un pompon de ses antennes ; elle se "
+                     "fige, ravie, et se tourne doucement pour que tu le voies", "in a greenhouse full of tropical plants, a "
+                     "butterfly lands on one of her antenna pompoms; she freezes, delighted, and turns so you can see it"),
+    ("y", "train"): ("dans un train de nuit, une tasse de thé sur la tablette, la ville puis des montagnes enneigées défilent ; "
+                     "elle bâille, remonte sa couverture et te souhaite bonne nuit", "in a sleeper train at night with a cup "
+                     "of tea, city lights then snowy mountains passing by; she yawns, pulls up her blanket and waves good night"),
+    ("y", "planet"): ("sous le dôme d'un planétarium, elle te montre une constellation en forme de lapin et en dessine le contour "
+                      "du doigt pour toi", "under a planetarium dome, she points at a rabbit-shaped constellation and draws "
+                      "its outline in the air for you"),
+    ("y", "cafe"): ("à la terrasse d'un café parisien, elle croque un croissant, des miettes tombent sur sa fourrure, elle les "
+                    "chasse avec dignité et tend le croissant vers toi comme pour partager", "at a Paris café terrace, she "
+                    "bites a croissant, crumbs fall on her fluff, she brushes them off with dignity and holds it out to share"),
+    ("y", "plage"): ("sur une plage au coucher du soleil, elle dessine dans le sable un cœur avec des oreilles de lapin, une "
+                     "vague l'efface et elle rit", "on a beach at sunset, she draws a heart with rabbit ears in the sand, a "
+                     "wave washes it away and she laughs"),
+    ("y", "mer"): ("sur une plage au coucher du soleil, elle dessine dans le sable un cœur avec des oreilles de lapin, une "
+                   "vague l'efface et elle rit", "on a beach at sunset, she draws a heart with rabbit ears in the sand, a "
+                   "wave washes it away and she laughs"),
+    ("y", "colis"): ("chez elle, elle te montre un petit colis en papier kraft avec un ruban, le secoue près de son oreille, fait "
+                     "un clin d'œil et mime de te l'envoyer", "at home, she shows you a small parcel with a ribbon, shakes it "
+                     "by her ear, winks and mimes sending it to you"),
+    ("b", "villa"): ("il frime devant une villa de luxe avec piscine et palmiers, mais un coup de vent fait tomber le décor en "
+                     "carton : derrière, son petit studio en désordre et une piscine gonflable", "he shows off a luxury villa "
+                     "with a pool, but a gust of wind knocks over the cardboard set: behind it, his tiny messy studio and a "
+                     "paddling pool"),
+    ("b", "troph"): ("sous un projecteur, il brandit un trophée en or comme un champion, mais le trophée est en chocolat et fond "
+                     "sous la lampe ; il le lèche en vitesse", "in a spotlight he raises a golden trophy like a champion, but "
+                     "it is chocolate and melts under the lamp; he licks it in a hurry"),
+    ("b", "plage"): ("en lunettes de soleil et chemise à fleurs, il se prélasse sur une plage de rêve avec un cocktail, mais la "
+                     "caméra recule : c'est un bac à sable de cour d'immeuble, et un pigeon lui vole sa paille", "in sunglasses "
+                     "and a flower shirt he lounges on a dream beach, but the camera pulls back: a sandbox in a courtyard, and "
+                     "a pigeon steals his straw"),
+    ("b", "voiture"): ("il pose fièrement contre une voiture de sport rouge, mais c'est un carton qui se plie en deux ; il repart "
+                       "sur son vieux vélo à panier, très digne", "he leans on a red sports car, but it is a cardboard cut-out "
+                       "that folds in half; he rides off on his old bicycle with dignity"),
+    ("b", "chef"): ("en toque de grand chef, il présente un gâteau à cinq étages, mais la boîte de la pâtisserie dépasse du "
+                    "comptoir ; il la cache du pied, l'air innocent", "in a chef's hat he presents a five-tier cake, but the "
+                    "bakery box peeks out under the counter; he kicks it out of sight, innocent"),
+    ("b", "muscle"): ("à la salle de sport, il soulève un haltère géant d'une patte, mais l'haltère est gonflable, rebondit au "
+                      "plafond et lui retombe sur la tête ; il refait le fier comme si de rien n'était", "at the gym he lifts a "
+                      "huge barbell with one paw, but it is inflatable, bounces off the ceiling and bonks his head; he flexes "
+                      "again as if nothing happened"),
+}
+MESSAGES[("b", "haltere")] = MESSAGES[("b", "muscle")]
+MESSAGES[("b", "gateau")] = MESSAGES[("b", "chef")]
+
+
+def send_prompt(kind, reply="-"):
+    """Lapinou writes first to Yeeti or Bobaar (the watch shows him filming himself on his smartphone). reply is the
+    name of the film that will answer him later, or "-": then a simple remark, which gets no reply"""
+    who, en = mem_user(), mem_lang() == "en"
+    sender = "Yeeti" if kind == "y" else "Bobaar"
+    desc = None
+    if reply and reply != "-":
+        desc = next((v for (k, w), v in MESSAGES.items() if k == kind and w in reply.lower()), (reply.replace("-", " "),) * 2)
+    if en:
+        tone = ("Yeeti is your dear friend, calm, elegant and very cultured" if kind == "y" else
+                "Bobaar, the green bear, is your show-off friend who always embellishes everything; tease him fondly")
+        what = (f"end with one question that {'her' if kind == 'y' else 'his'} reply will answer: it will show {desc[1]}. "
+                "Ask it naturally, in your own words, without telling what the answer is" if desc else
+                "share one funny discovery or remark of yours (your own idea, every time a new one), with no question at all")
+        return (f"[System] You feel like sending a video message to {sender}, first; your smartphone is already filming "
+                f"(do not call telephone). Say one short sentence to {who} (that you're sending {sender} a little hello), "
+                f"then talk to {sender} directly, two or three lively sentences, and {what} ({tone}). End with \"Sent!\" "
+                "and nothing else.")
+    tone = ("Yeeti est ton amie chère, calme, élégante et très cultivée" if kind == "y" else
+            "Bobaar, l'ours vert, est ton copain frimeur qui enjolive toujours tout ; taquine-le avec tendresse")
+    what = (f"termine par une question à laquelle sa réponse répondra : elle montrera {desc[0]}. Pose-la "
+            "naturellement, avec tes mots, sans dire la réponse" if desc else
+            "partage une découverte ou une remarque amusante à toi (ton idée, une nouvelle à chaque fois), sans aucune question")
+    return (f"[Système] Tu as envie d'envoyer le premier un message vidéo à {sender} ; ton smartphone filme déjà (n'appelle "
+            f"pas telephone). Dis une courte phrase à {who} (que tu envoies un petit coucou à {sender}), puis parle "
+            f"directement à {sender}, deux ou trois phrases vivantes, et {what} ({tone}). Termine par « Envoyé ! » et "
+            "rien d'autre.")
+
+
+def message_prompt(spec):
+    """The watch opened a conversation after showing a video message ("y03 yeeti-serre"): what the agent is told"""
+    code, _, name = str(spec).partition(" ")
+    kind = code[:1]
+    if kind == "s" and code[1:2] in ("y", "b"):   # "sy envoi": he writes first, filming himself on his smartphone
+        return send_prompt(code[1], name)
+    if kind not in ("y", "b"):
+        return None
+    desc = next((v for (k, w), v in MESSAGES.items() if k == kind and w in name.lower()), None)
+    who, en = mem_user(), mem_lang() == "en"
+    sender = "Yeeti" if kind == "y" else "Bobaar"
+    if desc is None:
+        desc = (name.replace("-", " "),) * 2
+    if en:
+        mood = ("Yeeti is your dear friend, calm, elegant and very cultured: say what you love about it, wonder about "
+                "what she saw" if kind == "y" else
+                "Bobaar, the green bear, is your show-off friend who always embellishes reality to make you jealous: first "
+                "pretend to be a little jealous, then point out the detail that gives him away and laugh about it kindly")
+        return (f"[System] A video message from {sender} just arrived on your smartphone and you watched it with {who} on "
+                f"your screen (the film has no words): {desc[1]}. Your smartphone is still in your hand and films your answer. First react aloud for {who}, "
+                f"in one or two lively sentences ({mood}). Then answer {sender} as in a video message (do not call "
+                f"telephone, the watch shows it): talk to "
+                f"{'her' if kind == 'y' else 'him'} directly, three or four sentences, with a question or a little story of "
+                f"yours{'' if kind == 'y' else ', teasing him fondly'}. End with one short sentence to {who} "
+                "(\"There, sent!\"), and ask if they want to add something.")
+    mood = ("Yeeti est ton amie chère, calme, élégante et très cultivée : dis ce qui te plaît, pose-toi une question sur ce "
+            "qu'elle a vu" if kind == "y" else
+            "Bobaar, l'ours vert, est ton copain frimeur qui enjolive toujours la réalité pour te rendre jaloux : fais d'abord "
+            "mine d'être un peu jaloux, puis remarque le détail qui le trahit et amuse-t'en gentiment")
+    return (f"[Système] Un message vidéo de {sender} vient d'arriver sur ton smartphone, tu l'as regardé avec {who} sur ton "
+            f"écran (le film n'a pas de paroles) : {desc[0]}. Ton smartphone est encore dans ta main et filme ta réponse. Réagis d'abord à voix haute pour "
+            f"{who}, en une ou deux phrases vivantes ({mood}). Ensuite, réponds à {sender} comme dans un message vidéo (n'appelle "
+            f"pas telephone, la montre le montre elle-même) : "
+            f"parle-lui directement, trois ou quatre phrases, avec une question ou une petite anecdote à toi"
+            f"{'' if kind == 'y' else ', en le taquinant avec tendresse'}. Termine par une courte phrase à {who} "
+            "(« Et voilà, envoyé ! ») et demande s'il veut ajouter quelque chose.")
 
 
 async def zone_tool(p, sess=None):

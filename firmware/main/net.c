@@ -28,6 +28,7 @@
 #include "driver/gpio.h"
 #include "driver/usb_serial_jtag.h"
 #include "motion.h"
+#include "msg.h"
 int batt_mv(void), batt_pct(void), batt_ma(void);   // main.c (BQ27220 gauge)
 #include "lwip/sockets.h"
 #include "esp_websocket_client.h"
@@ -37,9 +38,9 @@ int batt_mv(void), batt_pct(void), batt_ma(void);   // main.c (BQ27220 gauge)
 #include "net.h"
 #include "board.h"
 #if defined(BOARD_06)
-#define FW_HELLO "3.6-06"
+#define FW_HELLO "3.8-06"
 #else
-#define FW_HELLO "3.6"
+#define FW_HELLO "3.8"
 #endif
 #include "tools.h"
 
@@ -337,6 +338,15 @@ static void on_json(const char *txt, int len)
         cJSON *e = cJSON_GetObjectItem(m, "epoch");
         tools_set_clock(cJSON_IsNumber(e) ? (int64_t)e->valuedouble : 0, cJSON_GetStringValue(cJSON_GetObjectItem(m, "tz")),
                         cJSON_GetStringValue(cJSON_GetObjectItem(m, "zone")));
+    } else if (!strcmp(type, "weather")) {   // the weather now where the user lives (the weather films)
+        const char *sky = cJSON_GetStringValue(cJSON_GetObjectItem(m, "sky"));
+        msg_set_weather(sky);
+        ESP_LOGI(TAG, "weather now: %s", sky ? sky : "?");
+    } else if (!strcmp(type, "days")) {   // the user's birthday, from the relay's memory ("MM-DD")
+        const char *b = cJSON_GetStringValue(cJSON_GetObjectItem(m, "birthday"));
+        int mo, d;
+        if (b && sscanf(b, "%d-%d", &mo, &d) == 2 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) msg_set_birthday(mo - 1, d);
+        else msg_set_birthday(-1, -1);
     } else if (!strcmp(type, "converse")) {   // duo: a character asked the user something, his answer is awaited
         if (!g_sleep && !s_session) { ESP_LOGI(TAG, "conversation opened by the relay"); s_open_req = true; }
     } else if (!strcmp(type, "wake")) {   // the relay wakes Lapinou (a message from the other character)
@@ -378,7 +388,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
         char hello[220];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo " FW_HELLO "\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"boot\":%u,\"rssi\":%d,\"presence\":1,\"converse\":1,\"clock\":1,\"asleep\":%d,\"open\":%d}",
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"lapinoo " FW_HELLO "\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"resume\":1,\"boot\":%u,\"rssi\":%d,\"presence\":1,\"converse\":1,\"clock\":1,\"msg\":1,\"asleep\":%d,\"open\":%d}",
                          (unsigned)boot_id(), ap.rssi, s_asleep ? 1 : 0, s_session ? 1 : 0);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;
@@ -889,6 +899,8 @@ void net_forget(const char *ssid)
 #define BTN_GPIO 0
 #define SESSION_IDLE_S 30
 
+static char s_open_msg[40];   // the video message that opens this conversation (he comments on it, then answers)
+
 static void session_open(void)
 {
     if (s_session) return;
@@ -899,9 +911,14 @@ static void session_open(void)
     audio_cue(true);
     audio_play_flush();   // a duo line still playing gives way to the user
     ESP_LOGI(TAG, "session: open");
-    if (s_ws_up && esp_websocket_client_is_connected(s_ws))
+    if (s_open_msg[0] && s_ws_up && esp_websocket_client_is_connected(s_ws)) {
+        char js[96];
+        int k = snprintf(js, sizeof(js), "{\"type\":\"open\",\"msg\":\"%s\"}", s_open_msg);
+        esp_websocket_client_send_text(s_ws, js, k, pdMS_TO_TICKS(1000));
+    } else if (s_ws_up && esp_websocket_client_is_connected(s_ws))
         esp_websocket_client_send_text(s_ws, "{\"type\":\"open\"}", 15, pdMS_TO_TICKS(1000));
     else s_open_pending = true;   // sent on "relay connected"
+    s_open_msg[0] = 0;
 }
 
 static void session_close(const char *why)
@@ -969,6 +986,15 @@ void net_wake(void)
 }
 
 bool net_session_active(void) { return s_session; }
+bool net_online(void) { return s_ws_up && !s_wifi_off; }
+void net_end_session(const char *why) { if (s_session) session_close(why); }
+bool net_open_message(const char *code, const char *name)
+{
+    if (s_session || !net_online()) return false;
+    snprintf(s_open_msg, sizeof(s_open_msg), "%s %s", code, name);
+    session_open();
+    return true;
+}
 // the relay has used the link in the last 2 min (a duo scene, a message): no surprises meanwhile
 bool net_duo_busy(void) { return s_rx_t && esp_timer_get_time() - s_rx_t < 120000000LL; }
 int64_t net_last_activity(void) { return s_last_activity; }
@@ -1083,7 +1109,7 @@ static void session_task(void *arg)
             // the relay holds the next line until this arrives: a send that times out (the link busy
             // receiving) is tried again, for up to 10 s
             if (played_due && s_ws_up) {
-                if (esp_websocket_client_send_text(s_ws, "{\"type\":\"played\"}", 17, pdMS_TO_TICKS(300)) >= 0
+                if (esp_websocket_client_send_text(s_ws, "{\"type\":\"played\"}", 17, pdMS_TO_TICKS(5000)) >= 0
                     || now - played_due > 10000000) played_due = 0;
             }
         }
@@ -1116,7 +1142,8 @@ static void session_task(void *arg)
                 last_buf = now;
                 char js[48];
                 int n = snprintf(js, sizeof(js), "{\"type\":\"buf\",\"ms\":%d}", ms);
-                esp_websocket_client_send_text(s_ws, js, n, pdMS_TO_TICKS(100));
+                // (a short timeout here aborts the whole link when Wi-Fi is slow, cutting the answer: 5 s, like the others)
+                esp_websocket_client_send_text(s_ws, js, n, pdMS_TO_TICKS(5000));
             }
         }
         {
@@ -1130,7 +1157,7 @@ static void session_task(void *arg)
                 int n = snprintf(js, sizeof(js), "{\"type\":\"stats\",\"rssi\":%d,\"ch\":%d,\"underruns\":%u,\"gaps300\":%d,"
                                  "\"gap_max\":%d,\"up_max\":%d,\"batt_mv\":%d,\"batt_pct\":%d,\"batt_ma\":%d,\"moves\":%d,\"roams\":%d}", ap.rssi, ap.primary,
                                  audio_underruns() - s_st_ur0, s_st_gaps, s_st_gap_max, s_st_up_max, batt_mv(), batt_pct(), batt_ma(), s_moves, s_roams);
-                esp_websocket_client_send_text(s_ws, js, n, pdMS_TO_TICKS(200));
+                esp_websocket_client_send_text(s_ws, js, n, pdMS_TO_TICKS(5000));
             }
         }
         if (s_open_req) { s_open_req = false; if (!s_session) session_open(); }
@@ -1166,6 +1193,8 @@ static void wifireset_task(void *arg)
 //              answers on the watch's home address)
 //   wifireset  forget the networks added from the setup page
 //   conte      tell a little story now (contes/ on the card)
+//   msg [code] a video message now (from msg/ on the card), then the conversation about it
+//   film <code>  play a film of msg/ (no conversation); ciel <sky>  the weather as if the relay had sent it
 //   montre [aiguilles|chiffres]   watch face on (or off when it is on)
 //   u <size> <name>   receive <size> raw bytes and write them to the card as /sdcard/lapinoo/<name>
 //                     (tools/sd_upload.py: new animation packs without taking the card out)
@@ -1194,7 +1223,7 @@ static void console_task(void *arg)
         long usz; char uname[32];
         if (n > 4 && line[0] == 'u' && sscanf(line + 2, "%ld %31s", &usz, uname) == 2 && usz > 0 &&
             !strchr(!strncmp(uname, "snd/", 4) ? uname + 4 : !strncmp(uname, "photos/", 7) ? uname + 7 :
-                    !strncmp(uname, "contes/", 7) ? uname + 7 : uname, '/') &&
+                    !strncmp(uname, "contes/", 7) ? uname + 7 : !strncmp(uname, "msg/", 4) ? uname + 4 : uname, '/') &&
             !strstr(uname, "..")) {   // sounds go in snd/, the painting's photos in photos/, the stories in contes/
             char path[64];
             snprintf(path, sizeof(path), "/sdcard/lapinoo/upload.tmp");   // 8.3 name: long names may be off
@@ -1202,6 +1231,7 @@ static void console_task(void *arg)
             mkdir("/sdcard/lapinoo/snd", 0777);
             mkdir("/sdcard/lapinoo/photos", 0777);
             mkdir("/sdcard/lapinoo/contes", 0777);
+            mkdir("/sdcard/lapinoo/msg", 0777);
             FILE *f = fopen(path, "wb");
             uint8_t *buf = heap_caps_malloc(32768, MALLOC_CAP_SPIRAM);
             long got = 0; int fill = 0;
@@ -1251,6 +1281,10 @@ static void console_task(void *arg)
             else if (strstr(line, "chif")) g_watch_style = 0;
             if (g_watch) g_wake_req = true; else g_watch_req = true;
             ESP_LOGI(TAG, "usb: watch mode %s", g_watch ? "off" : "on");
+        } else if ((n >= 3 && !strncmp(line, "msg", 3)) || (n > 5 && !strncmp(line, "film ", 5)) || (n > 5 && !strncmp(line, "ciel ", 5)) ||
+                   (n > 6 && !strncmp(line, "envoi ", 6)) || (n == 7 && !strncmp(line, "reponse", 7))) {
+            snprintf(g_msg_req, sizeof(g_msg_req), "%.31s", line);   // test: a video message now, a film, the weather
+            ESP_LOGI(TAG, "usb: %s", line);
         } else if (n == 5 && !strncmp(line, "conte", 5)) {
             ESP_LOGI(TAG, "usb: story");
             g_conte_req = true;

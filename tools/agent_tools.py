@@ -74,6 +74,10 @@ TOOLS = [
                 "actif=true juste avant de raconter une histoire (courte ou en épisodes) ; raconte-la ensuite en entier à voix haute "
                 "dans la même réponse. actif=false seulement après l'avoir racontée, quand on passe à autre chose.",
                 {"actif": {"type": "boolean", "description": "true pour l'histoire, false pour revenir au bureau"}}, ["actif"]),
+    client_tool("telephone", "Lapinou sort son smartphone et se filme pour répondre à un message vidéo de Yeeti ou de Bobaar "
+                "(ou pour leur en envoyer un quand on le lui demande) : appelle-le avec actif=true juste avant de parler à ton ami, "
+                "puis parle-lui directement ; le téléphone se range tout seul quand tu as fini.",
+                {"actif": {"type": "boolean", "description": "true pour filmer ta réponse, false pour ranger le téléphone"}}),
     client_tool("rate", "Lapinou fait une petite moue compatissante puis encourage : appelle-le quand OWNER_NAME se trompe à un jeu, juste avant de donner la bonne réponse."),
     client_tool("bravo", "Lapinou secoue son hochet de joie : appelle-le quand OWNER_NAME donne une bonne réponse à un jeu, juste avant de le féliciter."),
     client_tool("get_time", "Donne la date et l'heure actuelles là où vit la personne (par défaut {tz}). À utiliser avant tout calcul d'heure."),
@@ -198,6 +202,10 @@ new_rule = ("- Tu contrôles la montre avec tes outils (volume, sommeil, heure, 
             "À chaque bonne réponse, appelle bravo avant de féliciter ; à chaque erreur, appelle rate avant de donner la réponse. "
             "Météo : sans lieu précisé, c'est {ville} ; cherche le bulletin du jour (web_search), donne-le en une ou deux phrases "
             "et appelle meteo avec le temps dominant. "
+            "Messages vidéo : de temps en temps, un message [Système] t'annonce un message vidéo de Yeeti (ton amie douce et "
+            "cultivée, la créature lavande à lunettes) ou de Bobaar (l'ours vert à l'écharpe moutarde, ton copain frimeur qui "
+            "enjolive toujours tout pour te rendre jaloux, et qu'un détail trahit toujours) : fais ce qu'il demande, avec "
+            "chaleur et humour ; parfois tu leur écris aussi le premier. La montre montre elle-même ton smartphone : n'appelle pas telephone pour ces messages. "
             "Numéros : si on te demande de chanter, danser, jouer de la guitare, faire le clown ou manger une carotte, appelle spectacle "
             "(tu peux aussi en proposer un de temps en temps pour amuser), puis dis seulement une courte phrase d'annonce. "
             "Adapte-les à ses goûts retenus, varie les thèmes, laisse deviner avant de donner la réponse, et ne propose pas de jeu au milieu "

@@ -14,3 +14,9 @@ typedef struct {
 
 int story_count(void);                          // stories on the card (scanned once; 0 without a card)
 bool story_play(const story_io_t *io, int k);   // k < 0: a random one (not the last played); false if none played
+
+// any film of the same format: base = path without extension ("/sdcard/lapinoo/msg/y03"), sound from base.pcm
+#define FILM_LOOP       1   // start again at the end, until io->stop says so
+#define FILM_SILENT     2   // no base.pcm, even if there is one: the film runs on the clock
+#define FILM_KEEP_AUDIO 4   // leave the speaker and the echo cancellation alone (his voice plays meanwhile)
+bool film_play(const story_io_t *io, const char *base, int flags);
