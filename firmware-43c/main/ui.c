@@ -78,6 +78,7 @@ static void touch_task(void *arg)
 
 bool ui_get_tap(ui_tap_t *t, int wait_ms) { return xQueueReceive(s_taps, t, pdMS_TO_TICKS(wait_ms)) == pdTRUE; }
 bool ui_tap_pending(void) { return uxQueueMessagesWaiting(s_taps) > 0; }
+void ui_fake_tap(int x, int y) { ui_tap_t t = {.x = x, .y = y}; xQueueSend(s_taps, &t, 0); }   // USB test
 
 void ui_init(void)
 {

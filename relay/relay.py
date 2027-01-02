@@ -1522,7 +1522,7 @@ DAV_TOOLS = {"agenda", "lister_calendriers", "chercher_contact"}
 
 # ---------------------------------------------------------------- what Lapinou can do (built from what is configured)
 def capabilities(persona=None):
-    parts = ["Sur la montre, je peux régler le volume, m'endormir, te donner l'heure, lancer des minuteurs et programmer des réveils, "
+    parts = ["Sur la montre, je peux régler le volume, m'endormir, te donner l'heure, lancer des minuteurs et un chronomètre qui s'affichent en grand, programmer des réveils, "
              "et je raccroche quand tu me dis au revoir."]
     if any(os.environ.get(k) for k in ("TAVILY_API_KEY", "BRAVE_SEARCH_API_KEY", "BRAVE_API_KEY", "EXA_API_KEY")):
         parts.append("Je peux chercher sur le web et te résumer les actualités, par exemple sur l'IA ou ta région.")

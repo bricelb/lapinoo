@@ -5,6 +5,7 @@
 
 #include <string.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -23,6 +24,9 @@
 #include "cJSON.h"
 #include "audio.h"
 #include "net.h"
+#include "clockface.h"
+#include "ui.h"
+#include "driver/usb_serial_jtag.h"
 #include "tools.h"
 #include "adpcm.h"
 
@@ -328,7 +332,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
         char hello[220];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"avatar-fw 1.3\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"rssi\":%d,\"presence\":1,\"converse\":1,\"clock\":1,\"asleep\":%d,\"open\":%d}",
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"avatar-fw 1.4\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"rssi\":%d,\"presence\":1,\"converse\":1,\"clock\":1,\"asleep\":%d,\"open\":%d}",
                          ap.rssi, s_asleep ? 1 : 0, s_session ? 1 : 0);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;
@@ -593,6 +597,39 @@ static void session_task(void *arg)
     }
 }
 
+// ---------------------------------------------------------------- USB test lines
+// logs go straight to the USB serial with a 2 ms timeout: they never wait for the Mac (a blocked log froze the
+// 85B's speaker once). Lines: "chrono" (stopwatch screen), "minuteur N" (a timer of N s, shown), "tap x y".
+static int log_usb(const char *fmt, va_list ap)
+{
+    char buf[320];
+    int n = vsnprintf(buf, sizeof buf, fmt, ap);
+    if (n <= 0) return n;
+    if (n >= (int)sizeof buf) n = sizeof buf - 1;
+    usb_serial_jtag_write_bytes(buf, n, pdMS_TO_TICKS(2));
+    return n;
+}
+
+static void console_task(void *arg)
+{
+    char line[96];
+    int n = 0;
+    for (;;) {
+        uint8_t c;
+        if (usb_serial_jtag_read_bytes(&c, 1, portMAX_DELAY) != 1) continue;
+        if (c != '\n' && c != '\r') { if (n < (int)sizeof(line) - 1) line[n++] = c; continue; }
+        line[n] = 0;
+        int x, y;
+        if (!strcmp(line, "chrono")) { g_tv_req = TV_CHRONO; ESP_LOGI(TAG, "usb: stopwatch"); }
+        else if (!strncmp(line, "minuteur ", 9) && atoi(line + 9) > 0) {
+            chrono_timer_set(atoi(line + 9) * 1000LL, "", true);
+            g_tv_req = TV_TIMER;
+            ESP_LOGI(TAG, "usb: timer %d s", atoi(line + 9));
+        } else if (sscanf(line, "tap %d %d", &x, &y) == 2) { ui_fake_tap(x, y); ESP_LOGI(TAG, "usb: tap %d,%d", x, y); }
+        n = 0;
+    }
+}
+
 void net_start(void)
 {
     nvs_handle_t h;
@@ -645,6 +682,11 @@ void net_start(void)
     xTaskCreatePinnedToCore(uplink_task, "uplink", 4096, NULL, 6, NULL, 0);
     xTaskCreatePinnedToCore(session_task, "session", 4096, NULL, 5, NULL, 0);
     tools_init();
+    usb_serial_jtag_driver_config_t uj = {.rx_buffer_size = 256, .tx_buffer_size = 2048};
+    if (usb_serial_jtag_driver_install(&uj) == ESP_OK) {
+        esp_log_set_vprintf(log_usb);
+        xTaskCreatePinnedToCoreWithCaps(console_task, "usbcmd", 3072, NULL, 3, NULL, 0, MALLOC_CAP_SPIRAM);
+    }
     s_ws_started = true;
     esp_websocket_client_start(s_ws);   // presence link: it connects as soon as Wi-Fi is up, and stays up while awake
     ESP_LOGI(TAG, "ready: press the top button to talk");

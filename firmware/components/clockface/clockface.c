@@ -335,3 +335,168 @@ void clock_strip(uint16_t *fb, int stride, int width, int y0, int y1, const stru
     for (int yy = bh / 2 - 3; yy < bh / 2 + 3; yy++) for (int xx = 0; xx < 3; xx++) put(x + bw + xx, by - bh / 2 + yy, fr, fg, fbl, 1.0f);
     text_at(&F_DATE, x + bw + gap + 3, by - F_DATE.h / 2, b, 170, 150, 130, 1.0f);
 }
+
+// ---------------------------------------------------------------- stopwatch and timer screen
+// the buttons sit on the diagonals, at this distance from the centre (410 px scale), this big
+#define TB_DIST 141.0f
+#define TB_RAD  33.0f
+
+static void tb_pos(int size, int i, float *cx, float *cy)
+{
+    float k = size / 410.0f, c = size / 2.0f, o = TB_DIST * k * 0.70710678f;
+    *cx = c + (i == TB_START || i == TB_STOP ? -o : o);
+    *cy = c + (i == TB_START || i == TB_PAUSE ? -o : o);
+}
+
+void timer_make_bg(uint16_t *dst, const uint16_t *src, int stride, int size, int dim_pct)
+{
+    // the picture darker, and darker still in a soft band behind the digits
+    float c = size / 2.0f, band = size * 62 / 410.0f;
+    for (int y = 0; y < size; y++) {
+        float d = fabsf(y + 0.5f - c) / band, v = d < 1 ? 0.45f : d < 1.8f ? 0.45f + 0.55f * (d - 1) / 0.8f : 1.0f;
+        int m = (int)(dim_pct * v * 256 / 100);
+        for (int x = 0; x < size; x++) {
+            int r, g, b;
+            unrgb(src[y * stride + x], &r, &g, &b);
+            dst[y * stride + x] = rgb(r * m >> 8, g * m >> 8, b * m >> 8);
+        }
+    }
+}
+
+void timer_band(int size, int *y0, int *y1)
+{
+    float k = size / 410.0f;
+    *y0 = ((int)(size / 2 - 60 * k)) & ~1;
+    *y1 = ((int)(size / 2 + 100 * k) + 1) & ~1;
+}
+
+int timer_hit(int size, int x, int y)
+{
+    float k = size / 410.0f, c = size / 2.0f;
+    for (int i = 0; i < TB_N; i++) {
+        float bx, by;
+        tb_pos(size, i, &bx, &by);
+        float dx = x - bx, dy = y - by, r = TB_RAD * k * 1.6f;   // a generous target: a finger is not a stylus
+        if (dx * dx + dy * dy < r * r) return i;
+    }
+    float dx = x - c, dy = y - c, r = 95 * k;
+    return dx * dx + dy * dy < r * r ? TB_MIDDLE : TB_NONE;
+}
+
+// a filled triangle (anti-aliased by 4x4 supersampling)
+static void tri(float ax, float ay, float bx, float by, float cx, float cy, int r, int g, int b, float alpha)
+{
+    int x0 = (int)fminf(ax, fminf(bx, cx)) - 1, x1 = (int)fmaxf(ax, fmaxf(bx, cx)) + 1;
+    int y0 = (int)fminf(ay, fminf(by, cy)) - 1, y1 = (int)fmaxf(ay, fmaxf(by, cy)) + 1;
+    for (int y = y0; y <= y1; y++)
+        for (int x = x0; x <= x1; x++) {
+            int in = 0;
+            for (int s = 0; s < 16; s++) {
+                float px = x + (s % 4 + 0.5f) / 4, py = y + (s / 4 + 0.5f) / 4;
+                float e1 = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+                float e2 = (cx - bx) * (py - by) - (cy - by) * (px - bx);
+                float e3 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx);
+                if ((e1 >= 0 && e2 >= 0 && e3 >= 0) || (e1 <= 0 && e2 <= 0 && e3 <= 0)) in++;
+            }
+            if (in) put(x, y, r, g, b, in / 16.0f * alpha);
+        }
+}
+
+static void rect_aa(float x0, float y0, float x1, float y1, float rad, int r, int g, int b, float alpha)
+{
+    for (int y = (int)y0 - 1; y <= (int)y1 + 1; y++)
+        for (int x = (int)x0 - 1; x <= (int)x1 + 1; x++) {
+            float cx = fminf(fmaxf(x + 0.5f, x0 + rad), x1 - rad), cy = fminf(fmaxf(y + 0.5f, y0 + rad), y1 - rad);
+            float dx = x + 0.5f - cx, dy = y + 0.5f - cy, d = sqrtf(dx * dx + dy * dy) - rad;
+            if (d < 0.5f) put(x, y, r, g, b, fminf(1, 0.5f - d) * alpha);
+        }
+}
+
+// an open ring (the reset arrow): from angle a0 to a1 (radians, clockwise from the top)
+static void arc(float cx, float cy, float rad, float w, float a0, float a1, int r, int g, int b, float alpha)
+{
+    for (int y = (int)(cy - rad - w); y <= (int)(cy + rad + w); y++)
+        for (int x = (int)(cx - rad - w); x <= (int)(cx + rad + w); x++) {
+            float dx = x + 0.5f - cx, dy = y + 0.5f - cy, a = atan2f(dx, -dy);
+            if (a < 0) a += 2 * (float)M_PI;
+            if (a < a0 || a > a1) continue;
+            float d = fabsf(sqrtf(dx * dx + dy * dy) - rad) - w / 2;
+            if (d < 0.5f) put(x, y, r, g, b, fminf(1, 0.5f - d) * alpha);
+        }
+}
+
+static void button(int size, int i, bool enabled, bool pressed)
+{
+    float k = size / 410.0f, cx, cy, R = TB_RAD * k;
+    tb_pos(size, i, &cx, &cy);
+    static const uint8_t COL[TB_N][3] = {{92, 178, 104}, {232, 170, 70}, {218, 88, 78}, {96, 150, 196}};
+    int r = COL[i][0], g = COL[i][1], b = COL[i][2];
+    if (!enabled) { int l = (r + g + b) / 3; r = g = b = l * 55 / 100; }
+    if (pressed) { r = r + (255 - r) / 2; g = g + (255 - g) / 2; b = b + (255 - b) / 2; }
+    disc(cx + 2 * k, cy + 3 * k, R + 1, 0, 0, 0, 0.45f);        // shadow
+    disc(cx, cy, R, r, g, b, 1.0f);
+    disc(cx, cy, R - 3 * k, r * 85 / 100, g * 85 / 100, b * 85 / 100, 1.0f);   // a rim
+    int ir = 255, ig = 248, ib = 236;
+    float a = enabled ? 1.0f : 0.55f, s = R * 0.42f;
+    if (i == TB_START) tri(cx - s * 0.7f, cy - s, cx - s * 0.7f, cy + s, cx + s * 1.05f, cy, ir, ig, ib, a);
+    else if (i == TB_PAUSE) {
+        rect_aa(cx - s * 0.85f, cy - s, cx - s * 0.25f, cy + s, 2.5f * k, ir, ig, ib, a);
+        rect_aa(cx + s * 0.25f, cy - s, cx + s * 0.85f, cy + s, 2.5f * k, ir, ig, ib, a);
+    } else if (i == TB_STOP) rect_aa(cx - s * 0.8f, cy - s * 0.8f, cx + s * 0.8f, cy + s * 0.8f, 3 * k, ir, ig, ib, a);
+    else {   // reset: an arrow going round clockwise, the gap and its head at the top left
+        float rr = s * 0.92f, w = 5.5f * k, a1 = 2 * (float)M_PI - 1.0f;
+        arc(cx, cy, rr, w, 0.0f, a1, ir, ig, ib, a);
+        float px = cx + rr * sinf(a1), py = cy - rr * cosf(a1);   // the end of the ring
+        float tx = cosf(a1), ty = sinf(a1), nx = sinf(a1), ny = -cosf(a1);   // along it, and outwards
+        float L = 9 * k, W = 8 * k;
+        tri(px + tx * L, py + ty * L, px + nx * W - tx * 2 * k, py + ny * W - ty * 2 * k,
+            px - nx * W - tx * 2 * k, py - ny * W - ty * 2 * k, ir, ig, ib, a);
+    }
+}
+
+static const char *timer_title(const timer_view_t *v)
+{
+    if (v->kind == TV_CHRONO) return v->en ? "Stopwatch" : "Chrono";
+    return v->en ? "Timer" : "Minuteur";
+}
+
+static const char *timer_state(const timer_view_t *v)
+{
+    switch (v->state) {
+    case TV_PAUSE: return v->en ? "Paused" : "En pause";
+    case TV_STOP: return v->en ? "Stopped" : "Stoppé";
+    case TV_DONE: return v->en ? "Time's up!" : "Terminé !";
+    default: return "";
+    }
+}
+
+void timer_draw(uint16_t *fb, int stride, int size, const uint16_t *bg, const timer_view_t *v)
+{
+    s_fb = fb; s_stride = stride; s_size = size;
+    for (int y = 0; y < size; y++)
+        if (bg) memcpy(fb + y * stride, bg + y * stride, size * 2);
+        else memset(fb + y * stride, 0, size * 2);
+    float k = size / 410.0f;
+    int c = size / 2;
+    text_c(&F_DATE, c, (int)(c - 78 * k), timer_title(v), 255, 225, 190, 3);
+    int64_t ms = v->ms < 0 ? 0 : v->ms;
+    // the timer counts whole seconds up (5:00 shows until a full second has gone), the stopwatch down
+    int64_t s = v->kind == TV_TIMER ? (ms + 999) / 1000 : ms / 1000;
+    char t[16];
+    snprintf(t, sizeof(t), "%02d:%02d:%02d", (int)(s / 3600 % 100), (int)(s / 60 % 60), (int)(s % 60));
+    int r = 255, g = 240, b = 222;
+    if (v->state == TV_PAUSE) { r = 250; g = 205; b = 120; }
+    else if (v->state == TV_STOP) { r = 200; g = 190; b = 180; }
+    else if (v->state == TV_DONE) { r = 255; g = 120; b = 100; if (v->blink) { r /= 2; g /= 2; b /= 2; } }
+    text_c(&F_CLOCK, c, c, t, r, g, b, 4);
+    const char *st = timer_state(v);
+    if (st[0]) text_c(&F_DATE, c, (int)(c + 66 * k), st, r, g, b, 3);
+    bool run = v->state == TV_RUN;
+    bool en[TB_N] = {
+        !run,                                                                  // start / resume
+        run,                                                                   // pause
+        run || v->state == TV_PAUSE || v->state == TV_DONE,                    // stop (the bell too)
+        v->state != TV_ZERO || run,                                            // reset
+    };
+    for (int i = 0; i < TB_N; i++) button(size, i, en[i], v->pressed == i);
+}
