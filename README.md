@@ -10,7 +10,7 @@ firmware, the relay and the tools.
 ## How it works
 
 ```
-ESP32-S3 watch (mic, speaker, 360 px screen)
+ESP32-S3 watch (mic, speaker, screen)
    │  16 kHz PCM audio both ways + JSON messages, over WebSocket (wss)
    ▼
 Docker relay (NAS, mini-PC…): keeps the keys, adds the tools (web, emails, calendar, memory)
@@ -23,10 +23,27 @@ The watch does the echo cancellation, the animation (TDV1 format: delta JPEG til
 and the local tools (volume, sleep, time, timers, alarms, battery, brightness, Wi-Fi). The relay does the rest and
 never lets an API key out.
 
-## Hardware
+## Supported watches
 
-- [Waveshare ESP32-S3-Touch-LCD-1.85B](https://www.waveshare.com/esp32-s3-touch-lcd-1.85b.htm): ESP32-S3, 16 MB
-  flash, 8 MB PSRAM, round 360x360 touch screen, ES8311 + ES7210 audio codec, IMU, battery gauge.
+| Watch | Character | Firmware folder | Firmware release | SD card / animation pack |
+|-------|-----------|-----------------|------------------|--------------------------|
+| [Waveshare ESP32-S3-Touch-LCD-1.85B](https://www.waveshare.com/esp32-s3-touch-lcd-1.85b.htm) ("85B"), round LCD 360x360 | Lapinoo | [`firmware/`](firmware/) (default build) | [v3.6-montre](https://github.com/bricelb/lapinoo/releases/tag/v3.6-montre): `lapinoo-firmware-3.6-beta-85b.zip` | [media-v0.3](https://github.com/bricelb/lapinoo/releases/tag/media-v0.3): `lapinoo-sd-85b.zip` |
+| [Waveshare ESP32-S3-Touch-AMOLED-2.06](https://www.waveshare.com/esp32-s3-touch-amoled-2.06.htm) ("06"), AMOLED 410x502 | Lapinoo (a second one, outside the duo) | [`firmware/`](firmware/), built with `LAPINOO_BOARD=06` (see below) | [v3.6-montre](https://github.com/bricelb/lapinoo/releases/tag/v3.6-montre): `lapinoo-firmware-3.6-beta-06.zip` | [media-v0.3](https://github.com/bricelb/lapinoo/releases/tag/media-v0.3): `lapinoo-sd-06.zip` |
+| [Waveshare ESP32-S3-Touch-AMOLED-1.43C](https://www.waveshare.com/esp32-s3-touch-amoled-1.43c.htm) ("43C"), round AMOLED 466x466 | Yeeti | [`firmware-43c/`](firmware-43c/) | [v3.6-montre](https://github.com/bricelb/lapinoo/releases/tag/v3.6-montre): `yeeti-firmware-43c-1.2.zip` | [media-43c-yeeti-v0.1](https://github.com/bricelb/lapinoo/releases/tag/media-43c-yeeti-v0.1): `avatar-466.tdv` (flash only, no SD card) |
+
+The 85B and the 06 share the same firmware folder, `firmware/`: the 06 only has its own settings
+(`sdkconfig.defaults.06`, `partitions-06.csv`). To build it for the 06:
+
+```bash
+cd firmware
+idf.py -B build06 -DLAPINOO_BOARD=06 -DSDKCONFIG=build06/sdkconfig -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.06" build
+```
+
+The 85B and the 06 have 16 MB and 32 MB of flash, 8 MB of PSRAM, a touch screen, an ES8311 + ES7210 audio codec, an
+IMU and a battery gauge.
+
+## Also needed
+
 - A microSD card (FAT32) for the scenes and sounds, optional.
 - An always-on machine with Docker for the relay.
 
@@ -34,7 +51,7 @@ never lets an API key out.
 
 | Folder | Contents |
 |--------|----------|
-| [`firmware/`](firmware/) | ESP-IDF firmware for the watch: build, configure, flash, SD card |
+| [`firmware/`](firmware/) | ESP-IDF firmware for the 85B and the 06 (Lapinoo): build, configure, flash, SD card |
 | [`firmware-43c/`](firmware-43c/) | Yeeti, a simplified firmware for the ESP32-S3-Touch-AMOLED-1.43C (466 px): fewer animations, same conversations |
 | [`relay/`](relay/) | Python relay (aiohttp) in Docker, agent creation, test client |
 | [`tools/`](tools/) | agent tools (`agent_tools.py`), animation encoders, SD card upload, listening bench, fonts and icons |
