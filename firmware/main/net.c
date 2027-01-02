@@ -38,9 +38,9 @@ int batt_mv(void), batt_pct(void), batt_ma(void);   // main.c (BQ27220 gauge)
 #include "net.h"
 #include "board.h"
 #if defined(BOARD_06)
-#define FW_HELLO "3.9-06"
+#define FW_HELLO "4.0-06"
 #else
-#define FW_HELLO "3.9"
+#define FW_HELLO "4.0"
 #endif
 #include "tools.h"
 

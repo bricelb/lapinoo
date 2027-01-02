@@ -50,7 +50,8 @@
 #if defined(BOARD_06)
 // Battery: AXP2101 power chip at 0x34 on the shared I2C bus (opened by the codec init). It gives the battery
 // voltage (ADC), whether USB power is present and whether it charges; no current. The charge in % comes from
-// the voltage, with the same Li-ion curve as the 85B.
+// the AXP2101's own fuel gauge (register 0xA4), which follows charging and discharging; the voltage curve below
+// is only its fallback. (The voltage alone jumps by ~45 points when the charger is plugged in: 13 -> 59 %.)
 static i2c_master_dev_handle_t s_pmu;
 static int pmu_rd(uint8_t reg)
 {
@@ -73,6 +74,8 @@ static void batt_init(void)
     if (id < 0) { ESP_LOGE("batt", "AXP2101 not answering"); s_pmu = NULL; return; }
     int adc = pmu_rd(0x30);
     if (adc >= 0) pmu_wr(0x30, adc | 0x01);   // battery voltage measurement on
+    int gc = pmu_rd(0x18);
+    if (gc >= 0) pmu_wr(0x18, gc | 0x08);     // its fuel gauge on (the charge in % comes from it, see batt_pct)
     ESP_LOGI("batt", "AXP2101 id 0x%02x", id);
 }
 int batt_mv(void)
@@ -109,7 +112,17 @@ int batt_ma(void);
 // (current x ~0.2 ohm: the screen and Wi-Fi draw ~300 mA, charging pushes ~330 mA), then a Li-ion curve.
 static const int16_t OCV_MV[] = {3300, 3400, 3500, 3600, 3650, 3700, 3750, 3800, 3900, 4000, 4100, 4180};
 static const int8_t OCV_PCT[] = {0, 2, 6, 13, 22, 35, 45, 55, 68, 80, 91, 100};
+#if defined(BOARD_06)
+static int batt_pct_v(void);
 int batt_pct(void)
+{
+    int g = pmu_rd(0xA4);
+    return g >= 0 && g <= 100 ? g : batt_pct_v();
+}
+static int batt_pct_v(void)
+#else
+int batt_pct(void)
+#endif
 {
     static int64_t t;
     static int pct = -1;
@@ -132,8 +145,8 @@ int batt_pct(void)
 #if defined(BOARD_06)
 void batt_dump(void)   // USB console "batt"
 {
-    ESP_LOGI("batt", "voltage %d mV, status1 0x%02x status2 0x%02x, AXP gauge %d %% | estimate %d %%",
-             batt_mv(), pmu_rd(0x00), pmu_rd(0x01), pmu_rd(0xA4), batt_pct());
+    ESP_LOGI("batt", "voltage %d mV, status1 0x%02x status2 0x%02x, AXP gauge %d %% (shown) | from the voltage %d %%",
+             batt_mv(), pmu_rd(0x00), pmu_rd(0x01), pmu_rd(0xA4), batt_pct_v());
 }
 static bool on_usb(void)
 {
@@ -231,6 +244,7 @@ static uint16_t *s_fb;                     // FB_W x FB_W RGB565 (big endian), P
 static uint16_t *s_bounce[BOUNCE_N];
 static int s_bounce_next;
 static SemaphoreHandle_t s_bounce_free;
+static SemaphoreHandle_t s_lcd_lock;       // one panel transfer at a time (see lcd_push)
 
 static bool IRAM_ATTR on_trans_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *e, void *ctx)
 {
@@ -245,8 +259,10 @@ static void lcd_wait_idle(void);
 // CO5300 AMOLED: no backlight, the panel's own brightness register (0x51)
 static void backlight(uint8_t v)   // 0..255
 {
+    xSemaphoreTakeRecursive(s_lcd_lock, portMAX_DELAY);
     lcd_wait_idle();
     esp_lcd_panel_io_tx_param(s_io, (0x02 << 24) | (0x51 << 8), &v, 1);
+    xSemaphoreGiveRecursive(s_lcd_lock);
 }
 
 // init sequence and 22-column offset from the Waveshare board pack (waveshare_boards 0.3.9,
@@ -301,6 +317,7 @@ static void lcd_init(void)
     ESP_LOGI(TAG, "CO5300 AMOLED 410x502 ready");
 
     s_bounce_free = xSemaphoreCreateCounting(BOUNCE_N, BOUNCE_N);
+    s_lcd_lock = xSemaphoreCreateRecursiveMutex();
     for (int i = 0; i < BOUNCE_N; i++) {
         s_bounce[i] = heap_caps_aligned_alloc(64, BOUNCE_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
         assert(s_bounce[i]);
@@ -371,6 +388,7 @@ static void lcd_init(void)
     esp_lcd_panel_disp_on_off(s_panel, true);
 
     s_bounce_free = xSemaphoreCreateCounting(BOUNCE_N, BOUNCE_N);
+    s_lcd_lock = xSemaphoreCreateRecursiveMutex();
     for (int i = 0; i < BOUNCE_N; i++) {
         s_bounce[i] = heap_caps_aligned_alloc(64, BOUNCE_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
         assert(s_bounce[i]);
@@ -398,8 +416,16 @@ void screen_set_brightness(int pct)
 int screen_brightness(void) { return (s_bright * 100 + 127) / 255; }
 
 // Push framebuffer rect [x0,x1) x [y0,y1) (even-aligned) through internal DMA bounce buffers, wait until sent.
+// The window is widened to even edges here: both panels take columns and rows in pairs, and an odd edge (the
+// Wi-Fi setup bubble has one) makes the panel wrap each row at the wrong width, so the picture shears in steps.
+// One push at a time: the brightness tool sends its command from the network task.
 static void lcd_push(int x0, int y0, int x1, int y1)
 {
+    x0 &= ~1; y0 &= ~1; x1 = (x1 + 1) & ~1; y1 = (y1 + 1) & ~1;
+    if (x1 > LCD_W) x1 = LCD_W;
+    if (y1 > SCREEN_H) y1 = SCREEN_H;
+    if (x1 <= x0 || y1 <= y0) return;
+    xSemaphoreTakeRecursive(s_lcd_lock, portMAX_DELAY);
     int w = x1 - x0;
     int rows_per = (BOUNCE_BYTES / (w * 2)) & ~1;      // even chunk height
     for (int y = y0; y < y1; y += rows_per) {
@@ -411,6 +437,7 @@ static void lcd_push(int x0, int y0, int x1, int y1)
         ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(s_panel, x0, y, x1, ye, b));
     }
     lcd_wait_idle();
+    xSemaphoreGiveRecursive(s_lcd_lock);
 }
 
 // ---------------------------------------------------------------- decoding
