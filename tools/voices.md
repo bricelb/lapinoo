@@ -1,4 +1,4 @@
-# Lapinou's voice (ElevenLabs)
+# Lapinoo's voice (ElevenLabs)
 
 The voice is chosen in `relay/.env` with `ELEVENLABS_VOICE_ID`. `python3 relay/setup_agent.py --list` shows the
 voices of your account and of the library. A custom voice is made in ElevenLabs (Voice Design), then its id is

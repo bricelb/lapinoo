@@ -9,14 +9,14 @@ watch ──wss──▶ tunnel / reverse proxy ──▶ relay (Docker, :8780) 
                                               │
                                               ├─ web search (Tavily, Brave or Exa)
                                               ├─ emails (Himalaya, IMAP/SMTP), iCloud calendar and contacts (CalDAV/CardDAV)
-                                              ├─ Lapinou's memory (data/memoire.json)
+                                              ├─ Lapinoo's memory (data/memoire.json)
                                               └─ Zoetrope frames on the local network (SSH, optional)
 ```
 
 ## Installation
 
 1. Copy this folder to the server, then `cp .env.example .env`. Fill in at least `ELEVENLABS_API_KEY` and
-   `OWNER_NAME` (the first name of the person Lapinou lives with).
+   `OWNER_NAME` (the first name of the person Lapinoo lives with).
 2. Create the agent: `python3 setup_agent.py`. The script creates a French-speaking agent, 16 kHz PCM in and out,
    and writes `ELEVENLABS_AGENT_ID` and a random `DEVICE_TOKEN` into `.env`, without printing any secret.
    `python3 setup_agent.py --list` shows the available voices and LLMs.
@@ -33,7 +33,7 @@ Cloudflare.
 
 ## Several watches, several characters
 
-One relay can serve several watches, each with its own character: Lapinou (the default) and Yeeti are described in
+One relay can serve several watches, each with its own character: Lapinoo (the default) and Yeeti are described in
 `relay.py` (greetings, the `mes_capacites` sentence). The relay reads the watch's hello before opening the
 conversation and picks the character from its firmware (`PERSONA_BY_FW=avatar-fw=yeeti`) or from `?persona=` in the
 watch's address. Each character has its own ElevenLabs agent (`ELEVENLABS_AGENT_ID_YEETI`, its voice and its
@@ -44,7 +44,7 @@ without rebuilding the image.
 
 ## Two characters together (duo mode)
 
-With two watches (Lapinou on the 1.85B, Yeeti on the 1.43C), the two characters can talk to each other. Nothing
+With two watches (Lapinoo on the 1.85B, Yeeti on the 1.43C), the two characters can talk to each other. Nothing
 changes with a single watch: duo mode only starts when both are awake and you ask them ("talk together"), and
 "be quiet" stops it. It needs firmwares that keep their link to the relay while awake (hello `"presence":1`) and the
 two tools `duo` and `message_pour` on the agents:
@@ -64,7 +64,7 @@ docker exec -i claude-avatar-relay python - < ../tools/duo_tools.py     # --remo
   its agent) and waits until the watch has finished playing it (`played`) before the next one.
 - **Theatre (in the same room).** "Tell me a story, both of you", "give me a quiz", a riddle, a puzzle, a debate,
   jokes, the daily bulletin, news, a fun fact, kind words: the relay has the scene written by an ElevenLabs text agent
-  (the "writer", who checks facts on the web), then has it played line by line. Lapinou adds his gestures (nod, pout,
+  (the "writer", who checks facts on the web), then has it played line by line. Lapinoo adds his gestures (nod, pout,
   acts). When the scene asks a question, you answer by pressing the button of either watch; the scene goes on
   according to the answer (15 min at most, `DUO_ANSWER_MIN`). The writer is created once, and its id goes into
   `.env` (`ELEVENLABS_AGENT_ID_DUO`):
@@ -84,7 +84,7 @@ python3 -m venv .venv && .venv/bin/pip install aiohttp sounddevice
 .venv/bin/python talk.py ws://<ip>:8780/ws       # directly on the local network
 ```
 
-The path is the watch's (token, relay, agent). The mic is muted while Lapinou speaks: headphones avoid the echo.
+The path is the watch's (token, relay, agent). The mic is muted while Lapinoo speaks: headphones avoid the echo.
 
 ## Watch ⇄ relay protocol (`/ws`)
 
@@ -104,7 +104,7 @@ The path is the watch's (token, relay, agent). The mic is muted while Lapinou sp
 
 ## Memory and companionship
 
-- Lapinou remembers who is talking to him and a few dozen facts per person (tools `memoriser`, `oublier`,
+- Lapinoo remembers who is talking to him and a few dozen facts per person (tools `memoriser`, `oublier`,
   `souvenirs`, `changer_utilisateur`, `langue`) in `data/memoire.json`, a file you can read and edit by hand.
 - He speaks French or English depending on the person, and remembers their language.
 - The first sentence varies with the time since the last chat. After a long pause, he checks who woke him up; if it
@@ -118,6 +118,6 @@ The path is the watch's (token, relay, agent). The mic is muted while Lapinou sp
 
 ## Zoetrope frames (optional)
 
-With `ZOETROPES=name=ip,…` in `.env`, Lapinou drives Zoetrope photo frames over SSH (user `admin`): he drops a JSON
+With `ZOETROPES=name=ip,…` in `.env`, Lapinoo drives Zoetrope photo frames over SSH (user `admin`): he drops a JSON
 command into their queue. Put a dedicated key in `data/ssh/zoe_ed25519`, its public key in the frames'
 `authorized_keys`, and their host keys in `data/ssh/known_hosts`.

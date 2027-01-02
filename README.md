@@ -1,6 +1,6 @@
 # Lapinoo
 
-Lapinou is a plush rabbit who lives in a round watch and talks with you out loud. He answers in French or English,
+Lapinoo is a plush rabbit who lives in a round watch and talks with you out loud. He answers in French or English,
 plays games, tells stories, gives the weather and the time, sets timers and alarms, reads his owner's calendar and
 emails, and comes alive on screen while he listens, thinks and speaks.
 
@@ -61,7 +61,7 @@ IMU and a battery gauge.
 1. **Accounts**: an [ElevenLabs](https://elevenlabs.io) key (conversational agents). Optional: a web search key
    (Tavily, Brave Search or Exa), an app password for email (IMAP/SMTP) and iCloud.
 2. **Relay**: follow [`relay/README.md`](relay/README.md). At the end, `curl http://localhost:8780/health` answers
-   and `talk.py` already lets you talk to Lapinou from a computer.
+   and `talk.py` already lets you talk to Lapinoo from a computer.
 3. **Access from outside**: a tunnel or an HTTPS reverse proxy to port 8780, so the watch can reach the relay over
    `wss://` when you are away from home.
 4. **Animations and sounds**: download them from the [media-v0.3 release](https://github.com/bricelb/lapinoo/releases/tag/media-v0.3)

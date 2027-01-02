@@ -1,8 +1,8 @@
 # Yeeti: simplified firmware for the Waveshare ESP32-S3-Touch-AMOLED-1.43C
 
 A simplified version of the firmware, for the round **ESP32-S3-Touch-AMOLED-1.43C** watch (466x466 AMOLED). Its
-character is **Yeeti**, a little creature that looks like no known animal: calmer than Lapinou and very cultured,
-with a voice of her own. Lapinou stays on the 1.85B (`../firmware`), and both watches go through the same relay
+character is **Yeeti**, a little creature that looks like no known animal: calmer than Lapinoo and very cultured,
+with a voice of her own. Lapinoo stays on the 1.85B (`../firmware`), and both watches go through the same relay
 (`../relay`), each with its own agent.
 
 It is the project's first firmware, the one the 1.85B firmware grew from. It has fewer animations, but the same
@@ -28,7 +28,7 @@ table of differences in [`../firmware/README.md`](../firmware/README.md). Tools 
 
 The relay picks the character from the firmware the watch announces (`"fw":"avatar-fw …"`). In its `.env`:
 `PERSONA_BY_FW=avatar-fw=yeeti` and `ELEVENLABS_AGENT_ID_YEETI=…` (see [`../relay/README.md`](../relay/README.md)).
-Without these settings, the 43C talks with the default agent, Lapinou's.
+Without these settings, the 43C talks with the default agent, Lapinoo's.
 
 ## Flash memory map (8 MB)
 
@@ -43,7 +43,7 @@ Without these settings, the 43C talks with the default agent, Lapinou's.
 ## 466 px animation pack
 
 The pack is not in this repo: download `avatar-466.tdv`, Yeeti's, from the
-[media-43c-yeeti-v0.1 release](https://github.com/bricelb/lapinoo/releases/tag/media-43c-yeeti-v0.1). Lapinou's
+[media-43c-yeeti-v0.1 release](https://github.com/bricelb/lapinoo/releases/tag/media-43c-yeeti-v0.1). Lapinoo's
 466 px pack stays in the [media-43c-v0.1 release](https://github.com/bricelb/lapinoo/releases/tag/media-43c-v0.1)
 and is flashed the same way. A pack is made with `../tools/encode_td.py` (466 px); it must hold at least the loops
 `neutre`, `attente`, `ecoute`, `reflexion`, `parole1`, `parole2`, `endort`, `dodo` and `reveil`.
