@@ -95,7 +95,7 @@ the other, `style` too; the choice is kept in NVS.
 ## Stopwatch and timer
 
 "Start a stopwatch", "lance un chrono", "set a timer for 5 minutes", "mets un minuteur de 10 minutes": the agent's
-`chrono` and `set_timer` tools show Lapinoo still (darker) with the time big in the middle, `hh:mm:ss`, and four
+`chrono` and `set_timer` tools show Lapinoo still (darker) with the time big in the middle, `hh:mm:ss` (the stopwatch adds tenths, `.d`), and four
 round buttons on the diagonals: Start (top left), Pause (top right), Stop (bottom left), Reset (bottom right). A
 button that does nothing at that moment is greyed. Drawn by `components/clockface` (`timer_draw`), counted by
 `chrono.c`, on the watch only: once started, both run without Wi-Fi.

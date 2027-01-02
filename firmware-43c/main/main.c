@@ -483,7 +483,7 @@ static int watch_face(bool have_sleep)
 // ---------------------------------------------------------------- stopwatch and timer screen
 // Yeeti still (darker), the time big in the middle, Start / Pause / Stop / Reset on the diagonals (clockface.c,
 // the counting in chrono.c: it runs on without Wi-Fi). A tap in the middle goes to the watch face, the top button
-// back to Yeeti (and she listens). Redrawn once a second, the digits' band only; the timer's end brings it back.
+// back to Yeeti (and she listens). Redrawn each second (the stopwatch: each tenth), the digits' band only; the timer's end brings it back.
 static void tv_draw(int kind, int pressed, bool full)
 {
     timer_view_t v = {.kind = kind, .state = chrono_state(kind), .ms = chrono_ms(kind), .en = net_lang_en(),
@@ -527,7 +527,7 @@ static int timer_screen(int kind, bool have_sleep)
             last_state = -1;
         }
         int64_t now = esp_timer_get_time();
-        if (ui_get_tap(&tap, 100)) {
+        if (ui_get_tap(&tap, 20)) {
             now = esp_timer_get_time();
             idle_since = now;
             if (g_ringing) g_ring_ack = true;   // any touch stops the bell
@@ -542,7 +542,7 @@ static int timer_screen(int kind, bool have_sleep)
         }
         if (pressed != TB_NONE && now > pressed_until) pressed = TB_NONE;
         int st = chrono_state(kind);
-        int64_t ms = chrono_ms(kind), sec = kind == TV_TIMER ? (ms + 999) / 1000 : ms / 1000;
+        int64_t ms = chrono_ms(kind), sec = kind == TV_TIMER ? (ms + 999) / 1000 : ms / 100;   // the stopwatch shows tenths
         bool blink = st == TV_DONE && g_ringing && ((now / 500000) & 1);
         if (st == TV_RUN || g_ringing) idle_since = now;
         bool full = st != last_state || pressed != last_pressed;

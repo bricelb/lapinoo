@@ -89,6 +89,35 @@ static void text_at(const font_t *f, int x, int y0, const char *s, int r, int g,
     }
 }
 
+// a glyph's alpha (0..15) at (k, yy), 0 outside
+static int glyph_a(const font_t *f, int c, int k, int yy)
+{
+    int gw = f->w[c];
+    if (k < 0 || k >= gw || yy < 0 || yy >= f->h) return 0;
+    return (f->px[f->off[c] + yy * ((gw + 1) / 2) + k / 2] >> (k & 1 ? 0 : 4)) & 15;
+}
+
+// the same text scaled down (sc < 1), each pixel sampling the glyph bilinearly
+static void text_at_s(const font_t *f, float sc, int x, int y0, const char *s, int r, int g, int b, float alpha)
+{
+    int h = (int)(f->h * sc + 0.5f);
+    while (*s) {
+        int c = next_glyph(&s);
+        if (c < 0 || c >= f->n) continue;
+        int w = (int)(f->w[c] * sc + 0.5f);
+        for (int yy = 0; yy < h; yy++)
+            for (int xx = 0; xx < w; xx++) {
+                float u = (xx + 0.5f) / sc - 0.5f, v = (yy + 0.5f) / sc - 0.5f;
+                int u0 = (int)floorf(u), v0 = (int)floorf(v);
+                float fu = u - u0, fv = v - v0;
+                float a = (glyph_a(f, c, u0, v0) * (1 - fu) + glyph_a(f, c, u0 + 1, v0) * fu) * (1 - fv) +
+                          (glyph_a(f, c, u0, v0 + 1) * (1 - fu) + glyph_a(f, c, u0 + 1, v0 + 1) * fu) * fv;
+                if (a > 0.05f) put(x + xx, y0 + yy, r, g, b, a * alpha / 15.0f);
+            }
+        x += w;
+    }
+}
+
 // centred on (cx, cy), with a soft dark shadow around it so it reads over the picture
 static void text_c(const font_t *f, int cx, int cy, const char *s, int r, int g, int b, int shadow)
 {
@@ -482,13 +511,33 @@ void timer_draw(uint16_t *fb, int stride, int size, const uint16_t *bg, const ti
     int64_t ms = v->ms < 0 ? 0 : v->ms;
     // the timer counts whole seconds up (5:00 shows until a full second has gone), the stopwatch down
     int64_t s = v->kind == TV_TIMER ? (ms + 999) / 1000 : ms / 1000;
-    char t[16];
+    char t[16], d[2] = {(char)('0' + ms / 100 % 10), 0};
     snprintf(t, sizeof(t), "%02d:%02d:%02d", (int)(s / 3600 % 100), (int)(s / 60 % 60), (int)(s % 60));
     int r = 255, g = 240, b = 222;
     if (v->state == TV_PAUSE) { r = 250; g = 205; b = 120; }
     else if (v->state == TV_STOP) { r = 200; g = 190; b = 180; }
     else if (v->state == TV_DONE) { r = 255; g = 120; b = 100; if (v->blink) { r /= 2; g /= 2; b /= 2; } }
-    text_c(&F_CLOCK, c, c, t, r, g, b, 4);
+    if (v->kind == TV_CHRONO) {
+        // the stopwatch's tenths: a smaller digit after a dot, on the big digits' baseline, the whole centred
+        const float sc = 0.6f;
+        int wt = text_w(&F_CLOCK, t), gap = (int)(4 * k), dot = (int)(9 * k) | 1;
+        int wd = (int)(text_w(&F_CLOCK, d) * sc + 0.5f);
+        int x = c - (wt + gap + dot + gap + wd) / 2, y0 = c - F_CLOCK.h / 2, base = y0 + (int)(F_CLOCK.h * 0.812f);
+        text_c(&F_CLOCK, x + wt / 2, c, t, r, g, b, 4);
+        int dx = x + wt + gap + dot / 2, dy = base - dot / 2;
+        for (int yy = -dot; yy <= dot; yy++)   // the dot, with the same soft shadow
+            for (int xx = -dot; xx <= dot; xx++) {
+                float q = sqrtf((float)(xx * xx + yy * yy)), rr = dot / 2.0f;
+                if (q <= rr + 3) put(dx + xx + 1, dy + yy + 2, 0, 0, 0, 0.35f);
+                if (q <= rr + 0.5f) put(dx + xx, dy + yy, r, g, b, q > rr - 0.5f ? rr + 0.5f - q : 1.0f);
+            }
+        // the tenth: the big digits' font at 60 %, on the same baseline
+        int tx = x + wt + gap + dot + gap, ty = base - (int)(F_CLOCK.h * 0.812f * sc + 0.5f);
+        for (int sy = -3; sy <= 3; sy++)
+            for (int sx = -3; sx <= 3; sx++)
+                if (sx * sx + sy * sy <= 9) text_at_s(&F_CLOCK, sc, tx + sx + 1, ty + sy + 2, d, 0, 0, 0, 0.16f);
+        text_at_s(&F_CLOCK, sc, tx, ty, d, r, g, b, 1.0f);
+    } else text_c(&F_CLOCK, c, c, t, r, g, b, 4);
     const char *st = timer_state(v);
     if (st[0]) text_c(&F_DATE, c, (int)(c + 66 * k), st, r, g, b, 3);
     bool run = v->state == TV_RUN;
