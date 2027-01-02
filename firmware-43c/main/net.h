@@ -11,4 +11,5 @@ void net_asleep(void);   // the display went to sleep: tell the relay, Wi-Fi off
 void net_awake(void);    // woken: Wi-Fi back on if it was off
 #include <stdint.h>
 bool net_session_active(void);
+bool net_lang_en(void);   // the household speaks English (the relay's "lang", kept in NVS)
 int64_t net_last_activity(void);   // last real speech (either side)

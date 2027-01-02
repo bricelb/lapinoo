@@ -38,9 +38,9 @@ int batt_mv(void), batt_pct(void), batt_ma(void);   // main.c (BQ27220 gauge)
 #include "net.h"
 #include "board.h"
 #if defined(BOARD_06)
-#define FW_HELLO "3.8-06"
+#define FW_HELLO "3.9-06"
 #else
-#define FW_HELLO "3.8"
+#define FW_HELLO "3.9"
 #endif
 #include "tools.h"
 
@@ -254,8 +254,10 @@ static void send_ring_text(void)
     free(js); cJSON_Delete(o);
 }
 
-// the language he speaks now, from his last sentence: his recorded phrases are in the same one
+// the language he speaks now: the household's, from the relay ({"type":"lang"}); an older relay sends none, then it is
+// guessed from his last sentence. His recorded phrases and the screen texts follow it.
 static volatile bool s_lang_en;
+static bool s_lang_relay;   // the relay said which language: no more guessing
 bool net_lang_en(void)
 {
     static bool loaded;
@@ -305,7 +307,7 @@ static void on_json(const char *txt, int len)
     } else if (!strcmp(type, "user_text") || !strcmp(type, "agent_text")) {
         const char *t = cJSON_GetStringValue(cJSON_GetObjectItem(m, "text"));
         ESP_LOGI(TAG, "%s: %s", type[0] == 'u' ? "you" : "agent", t ? t : "");
-        if (t && type[0] == 'a' && strlen(t) > 12) {
+        if (t && type[0] == 'a' && strlen(t) > 12 && !s_lang_relay) {
             bool en = looks_english(t);
             if (en != s_lang_en) {   // kept: offline (no Wi-Fi yet), he speaks the language he last spoke
                 s_lang_en = en;
@@ -314,6 +316,17 @@ static void on_json(const char *txt, int len)
             }
         }
         if (t && strcmp(t, "...")) s_last_activity = esp_timer_get_time();
+    } else if (!strcmp(type, "lang")) {   // the household's language (sent with each hello and when it changes)
+        const char *c = cJSON_GetStringValue(cJSON_GetObjectItem(m, "code"));
+        bool en = c && !strncmp(c, "en", 2);
+        s_lang_relay = true;
+        net_lang_en();   // (loads the saved one first)
+        if (en != s_lang_en) {
+            s_lang_en = en;
+            nvs_handle_t h;
+            if (nvs_open("ui", NVS_READWRITE, &h) == ESP_OK) { nvs_set_u8(h, "lang_en", en); nvs_commit(h); nvs_close(h); }
+        }
+        ESP_LOGI(TAG, "language: %s", en ? "English" : "French");
     } else if (!strcmp(type, "ready")) {
         ESP_LOGI(TAG, "conversation ready");
         g_link_state = LINK_LISTENING;
@@ -347,6 +360,8 @@ static void on_json(const char *txt, int len)
         int mo, d;
         if (b && sscanf(b, "%d-%d", &mo, &d) == 2 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) msg_set_birthday(mo - 1, d);
         else msg_set_birthday(-1, -1);
+    } else if (!strcmp(type, "hold")) {   // duo: a scene is being played with the other watch, do not doze off meanwhile
+        s_last_activity = esp_timer_get_time();
     } else if (!strcmp(type, "converse")) {   // duo: a character asked the user something, his answer is awaited
         if (!g_sleep && !s_session) { ESP_LOGI(TAG, "conversation opened by the relay"); s_open_req = true; }
     } else if (!strcmp(type, "wake")) {   // the relay wakes Lapinou (a message from the other character)

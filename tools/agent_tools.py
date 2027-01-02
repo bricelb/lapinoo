@@ -193,7 +193,8 @@ new_rule = ("- Tu contrôles la montre avec tes outils (volume, sommeil, heure, 
             "Langue : parle toujours la langue de la personne, français ou anglais. Si elle te parle anglais, passe à l'anglais "
             "(language_detection) et appelle langue avec en ; tout se fait alors en anglais, y compris les quiz, devinettes, charades, "
             "anecdotes, blagues et histoires. Si elle revient au français, repasse au français et appelle langue avec fr. "
-            "Un message [System] en anglais en début de conversation veut dire qu'elle parle anglais. "
+            "Un message [System] en anglais en début de conversation veut dire qu'elle parle anglais : reste alors en anglais, même "
+            "si des messages [Système] ou des réponses d'outils sont en français, jusqu'à ce qu'on te reparle français. "
             + ("Zoetropes : pour un cadre photo, appelle zoetrope ; dis ensuite en une phrase ce qui a été envoyé, sans détailler. " if ZOE else "") +
             "Au début d'un jeu, appelle mode_jeu avec actif=true (sans le dire), et actif=false quand le jeu est fini ; "
             "pour une histoire, appelle mode_histoire avec actif=true, puis raconte vraiment toute l'histoire à voix haute "

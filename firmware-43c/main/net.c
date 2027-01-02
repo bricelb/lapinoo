@@ -54,6 +54,26 @@ static uint16_t *s_listen;          // what the microphone heard, for the relay'
 static volatile int s_listen_n, s_listen_max;
 static volatile bool s_listen_on, s_listen_done;
 
+// the household's language, from the relay ({"type":"lang","code":"en"|"fr"}), kept across restarts
+static volatile int s_lang = -1;   // -1: not loaded yet
+bool net_lang_en(void)
+{
+    if (s_lang < 0) {
+        nvs_handle_t h;
+        uint8_t v = 0;
+        if (nvs_open("ui", NVS_READONLY, &h) == ESP_OK) { nvs_get_u8(h, "lang_en", &v); nvs_close(h); }
+        s_lang = v ? 1 : 0;
+    }
+    return s_lang == 1;
+}
+static void lang_set(bool en)
+{
+    if (net_lang_en() == en) return;
+    s_lang = en;
+    nvs_handle_t h;
+    if (nvs_open("ui", NVS_READWRITE, &h) == ESP_OK) { nvs_set_u8(h, "lang_en", en); nvs_commit(h); nvs_close(h); }
+}
+
 static char *cfg_str(nvs_handle_t h, const char *key)
 {
     size_t len = 0;
@@ -257,10 +277,16 @@ static void on_json(const char *txt, int len)
         char *js = cJSON_PrintUnformatted(o);
         esp_websocket_client_send_text(s_ws, js, strlen(js), pdMS_TO_TICKS(1000));
         free(js); cJSON_Delete(o);
+    } else if (!strcmp(type, "lang")) {   // the household's language: her alarm notes and the watch face follow it
+        const char *c = cJSON_GetStringValue(cJSON_GetObjectItem(m, "code"));
+        lang_set(c && !strncmp(c, "en", 2));
+        ESP_LOGI(TAG, "language: %s", net_lang_en() ? "English" : "French");
     } else if (!strcmp(type, "clock")) {   // the time and the user's time zone (watch mode)
         cJSON *e = cJSON_GetObjectItem(m, "epoch");
         tools_set_clock(cJSON_IsNumber(e) ? (int64_t)e->valuedouble : 0, cJSON_GetStringValue(cJSON_GetObjectItem(m, "tz")),
                         cJSON_GetStringValue(cJSON_GetObjectItem(m, "zone")));
+    } else if (!strcmp(type, "hold")) {   // duo: a scene is being played with the other watch, do not doze off meanwhile
+        s_last_activity = esp_timer_get_time();
     } else if (!strcmp(type, "converse")) {   // duo: a character asked the user something, his answer is awaited
         if (!g_sleep && !s_session) { ESP_LOGI(TAG, "conversation opened by the relay"); s_open_req = true; }
     } else if (!strcmp(type, "wake")) {   // the relay wakes the character (a message from the other one)
@@ -302,7 +328,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
         char hello[220];
-        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"avatar-fw 1.2\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"rssi\":%d,\"presence\":1,\"converse\":1,\"clock\":1,\"asleep\":%d,\"open\":%d}",
+        int n = snprintf(hello, sizeof(hello), "{\"type\":\"hello\",\"fw\":\"avatar-fw 1.3\",\"codec\":\"adpcm\",\"sentence\":\"pieces\",\"rssi\":%d,\"presence\":1,\"converse\":1,\"clock\":1,\"asleep\":%d,\"open\":%d}",
                          ap.rssi, s_asleep ? 1 : 0, s_session ? 1 : 0);
         esp_websocket_client_send_text(s_ws, hello, n, pdMS_TO_TICKS(1000));
         g_link_state = LINK_IDLE;

@@ -180,7 +180,7 @@ void ui_draw_volume(uint16_t *fb, int stride)
         int x0 = (W - PILL_W) / 2, y0 = pill_y(i);
         if (i == UI_ACT_SLEEP) {
             pill(fb, stride, x0, y0, PILL_W, PILL_H, night);
-            text(fb, stride, W / 2, y0 + PILL_H / 2, "Dodo", 3, white);
+            text(fb, stride, W / 2, y0 + PILL_H / 2, net_lang_en() ? "Sleep" : "Dodo", 3, white);
             continue;
         }
         bool sel = i == s_level;
@@ -374,7 +374,7 @@ static void icon(uint16_t *fb, int stride, int id, int cx, int cy)
         }
 }
 
-#define FW_VERSION "3.8 beta"
+#define FW_VERSION "3.9 beta"
 #define BTN_R 34
 typedef struct { int cx, cy, r, id; } btn_t;
 static btn_t s_btn[6];

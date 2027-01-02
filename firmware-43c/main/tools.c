@@ -184,9 +184,13 @@ static void ring(const alarm_t *a)
     // a tap or the top button, or 60 s; the rabbit wakes up meanwhile. Then the agent announces it by voice.
     ESP_LOGI(TAG, "%s rings: %s (asleep %d)", a->kind ? "alarm" : "timer", a->label, g_sleep);
     if (ui_level() == 0) ui_set_level(2, false);   // muted: ring at 50% anyway (not saved)
-    snprintf(g_ring_text, sizeof(g_ring_text), "[Système] %s%s%s vient de sonner. Annonce-le en une phrase.",
-             a->kind ? "Le réveil" : "Le minuteur", a->label[0] ? " « " : "", a->label[0] ? a->label : "");
-    if (a->label[0]) strlcat(g_ring_text, " »", sizeof(g_ring_text));
+    if (net_lang_en())
+        snprintf(g_ring_text, sizeof(g_ring_text), "[System] %s%s%s%s just rang. Announce it in one English sentence.",
+                 a->kind ? "The alarm" : "The timer", a->label[0] ? " \"" : "", a->label[0] ? a->label : "", a->label[0] ? "\"" : "");
+    else
+        snprintf(g_ring_text, sizeof(g_ring_text), "[Système] %s%s%s vient de sonner. Annonce-le en une phrase.",
+                 a->kind ? "Le réveil" : "Le minuteur", a->label[0] ? " « " : "", a->label[0] ? a->label : "");
+    if (a->label[0] && !net_lang_en()) strlcat(g_ring_text, " »", sizeof(g_ring_text));
     g_ring_ack = false;
     g_ringing = true;
     g_wake_req = g_sleep || g_watch;   // the display loop plays the wake-up animation (or leaves the watch face)

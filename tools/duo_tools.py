@@ -45,23 +45,26 @@ def tools_for(me, you):
     S = lambda d, **kw: dict({"type": "string", "description": d}, **kw)
     return [
         client_tool("duo", f"Mode duo avec {you}, l'autre personnage, sur l'autre montre. action=commencer quand on vous demande de parler "
-                    "ensemble (« parlez ensemble », « discutez tous les deux », « dis bonjour à " + you + " »...) ; action=arreter quand on "
-                    "vous dit de vous taire ou d'arrêter (« taisez-vous », « chut tous les deux ») ; action=etat pour savoir si le mode est "
+                    "ensemble (« parlez ensemble », « discutez tous les deux », « dis bonjour à " + you + " », en anglais « talk together », "
+                    "« talk to each other », « say hello to " + you + " »...) ; action=arreter quand on "
+                    "vous dit de vous taire ou d'arrêter (« taisez-vous », « chut tous les deux », en anglais « be quiet », "
+                    "« stop talking », « shush, you two ») ; action=etat pour savoir si le mode est "
                     "actif et si l'autre est réveillé ; action=scene quand on vous demande de jouer, raconter ou faire quelque chose "
-                    "« tous les deux » (histoire, blagues, devinette, énigme, quiz, débat, bulletin du jour, nouvelles, anecdote, mots "
-                    "gentils, papotage), et avec genre=capacites quand on vous demande ce que vous savez faire ensemble ; action=reponse quand une scène attend la réponse de la personne et qu'elle répond. "
-                    "Lis la réponse et suis-la.",
+                    "« tous les deux » / « both of you » (histoire, blagues, devinette, énigme, quiz, débat, bulletin du jour, nouvelles, anecdote, mots "
+                    "gentils, papotage), et avec genre=capacites quand on vous demande ce que vous savez faire ensemble (« what can you do together? ») ; action=reponse quand une scène attend la réponse de la personne et qu'elle répond. "
+                    "Lis la réponse et suis-la, et réponds toujours dans la langue de la conversation.",
                     {"action": S("commencer, arreter, etat, scene ou reponse", enum=["commencer", "arreter", "etat", "scene", "reponse"]),
                      "genre": S("Pour scene : le genre", enum=["histoire", "blague", "devinette", "enigme", "quiz", "debat", "bulletin",
                                                               "nouvelles", "anecdote", "gentillesse", "papotage", "capacites", "libre"]),
                      "sujet": S("Pour scene, facultatif : le sujet ou le thème demandé"),
                      "joueur": S("Pour devinette, énigme ou quiz : moi si la personne veut jouer elle-même (« pose-moi une devinette », "
-                                 "« je veux deviner »), eux si les deux personnages jouent entre eux (par défaut, et toujours pour « tous les deux », "
+                                 "« je veux deviner », « ask me a riddle », « I want to guess »), eux si les deux personnages jouent entre eux (par défaut, et toujours pour « tous les deux », "
                                  "« entre vous », « ensemble »)", enum=["eux", "moi"]),
                      "texte": S("Pour reponse : ce que la personne a répondu, tel quel")}, ["action"], timeout=20),
         client_tool("message_pour", f"Transmet un message à {you}, qui le dira à voix haute sur sa montre, là où elle se trouve "
-                    f"(« dis à {you} qu'on passe à table »). annonce : la phrase exacte que {you} dira, à la première personne, par exemple "
-                    f"« {me} me dit qu'on doit passer à table. ». Dis ensuite honnêtement ce que la réponse indique : transmis, ou pas remis.",
+                    f"(« dis à {you} qu'on passe à table », « tell {you} dinner is ready »). annonce : la phrase exacte que {you} dira, "
+                    f"à la première personne, dans la langue de la conversation, par exemple « {me} me dit qu'on doit passer à table. » "
+                    f"ou « {me} says dinner is ready. ». Dis ensuite honnêtement ce que la réponse indique : transmis, ou pas remis.",
                     {"annonce": S(f"La phrase que {you} dira, telle quelle"), "pour": S("Le personnage qui reçoit le message")}, ["annonce"]),
     ]
 
@@ -84,6 +87,8 @@ Règles :
 - Une devinette est une vraie devinette (« Qu'est-ce qui… ? », « Je suis… qui suis-je ? »), avec une réponse courte et précise,
   pas une question de culture générale.
 - Pour la suite d'une scène, réagis d'abord à la réponse de la personne, puis continue ou conclus ; fin = true quand c'est fini.
+- Langue : écris les répliques et la question dans la langue demandée (« Langue : » ou une demande écrite en anglais :
+  tout en anglais, avec des blagues et devinettes qui marchent en anglais) ; les clés du JSON restent telles quelles.
 - Gestes : seulement pour le personnage indiqué, au plus trois par scène, parmi la liste donnée (bravo pour une bonne réponse,
   rate pour une erreur)."""
 WRITER_NAME = "Duo writer (Lapinoo relay)"
@@ -135,7 +140,9 @@ for persona, (me, aid) in CHARS.items():
         text = text.rstrip() + RULE + (f"{you} est l'autre personnage, sur une autre montre. N'en parle jamais de toi-même : utilise duo "
                                        f"et message_pour seulement quand on te le demande, ou quand un message [Système] dit que le "
                                        "mode duo est actif. Un message [Système] qui te demande de dire un message tel quel : dis-le tel quel. "
-                                       f"Quand duo lance une scène, dis une phrase très courte puis tais-toi : {you} et toi la jouez ensuite.")
+                                       f"Quand duo lance une scène, dis une phrase très courte puis tais-toi : {you} et toi la jouez ensuite. "
+                                       "Les réponses de duo et les messages [Système] peuvent être en français : parle toujours "
+                                       "la langue de la conversation (en anglais si la personne parle anglais).")
     # both names as speech recognition keywords ("Yeeti" was heard as "Jessie")
     kw = [k for k in (agent["conversation_config"].get("asr") or {}).get("keywords") or [] if k not in ("Yeeti", "Lapinou")]
     if not REMOVE:
