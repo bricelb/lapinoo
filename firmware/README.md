@@ -1,59 +1,60 @@
-# Firmware Lapinoo pour la Waveshare ESP32-S3-Touch-LCD-1.85B
+# Lapinoo firmware for the Waveshare ESP32-S3-Touch-LCD-1.85B
 
-Firmware de la montre ronde **ESP32-S3-Touch-LCD-1.85B** (360x360) : avatar animé, audio full-duplex vers le relais
-(`../relay`), annulation d'écho, écran tactile (zones sur l'image du bureau, réglages), outils locaux (heure,
-minuteurs, réveils, batterie, luminosité, signal Wi-Fi), scènes et sons lus depuis la carte microSD, portail Wi-Fi.
+Firmware for the round **ESP32-S3-Touch-LCD-1.85B** watch (360x360): animated avatar, full-duplex audio to the relay
+(`../relay`), echo cancellation, touch screen (zones on the desk picture, settings), local tools (time, timers,
+alarms, battery, brightness, Wi-Fi signal), scenes and sounds read from the microSD card, Wi-Fi portal. The same
+folder also builds for the Waveshare ESP32-S3-Touch-AMOLED-2.06 ("06", see [Build](#build)).
 
-Il vient d'un premier firmware écrit pour la ESP32-S3-Touch-AMOLED-1.43C (466 px) ; le tableau ci-dessous garde
-les différences pour qui voudrait le reporter sur une autre carte.
+It grew from a first firmware written for the ESP32-S3-Touch-AMOLED-1.43C (466 px); the table below keeps the
+differences for anyone who would like to port it to another board.
 
-## Ce qui change par rapport à la 1.43C
+## What changes from the 1.43C
 
-| Fonction | 1.43C | 1.85B |
+| Function | 1.43C | 1.85B |
 |----------|-------|-------|
-| Écran | CO5300 AMOLED 466x466, QSPI 40 MHz, luminosité par commande 0x51 | ST77916 LCD 360x360, QSPI 80 MHz (CLK 40, D0-D3 46/45/42/41, CS 21, RST 3), rétroéclairage PWM sur GPIO5 |
-| Tactile | CST820, RST 16, monté tourné de 180° | CST816S (0x15), RST 1, pas de rotation (`TP_FLIP` dans `ui.c` si besoin) |
-| Codec | ES8311 + ES7210, I2C 47/48, PA 46 | ES8311 + ES7210, I2C SDA 11 / SCL 10, I2S MCLK 2 BCLK 48 WS 38 DIN 39 DOUT 47, PA 9 (carte `S3_LCD_1_85B` dans `components/codec_board/board_cfg.txt`) |
-| Batterie | tension par ADC (GPIO4) | jauge BQ27220 (0x55) : tension, %, courant |
-| Flash | 8 Mo | 16 Mo : app 3 Mo, pack d'animation 12,9 Mo |
-| microSD | aucune | SDMMC 4 bits (CLK 15, CMD 14, D0-D3 16/17/12/13), FAT32 |
+| Screen | CO5300 AMOLED 466x466, QSPI 40 MHz, brightness via command 0x51 | ST77916 LCD 360x360, QSPI 80 MHz (CLK 40, D0-D3 46/45/42/41, CS 21, RST 3), PWM backlight on GPIO5 |
+| Touch | CST820, RST 16, mounted rotated by 180° | CST816S (0x15), RST 1, no rotation (`TP_FLIP` in `ui.c` if needed) |
+| Codec | ES8311 + ES7210, I2C 47/48, PA 46 | ES8311 + ES7210, I2C SDA 11 / SCL 10, I2S MCLK 2 BCLK 48 WS 38 DIN 39 DOUT 47, PA 9 (board `S3_LCD_1_85B` in `components/codec_board/board_cfg.txt`) |
+| Battery | voltage through ADC (GPIO4) | BQ27220 gauge (0x55): voltage, %, current |
+| Flash | 8 MB | 16 MB: 3 MB app, 12.9 MB animation pack |
+| microSD | none | 4-bit SDMMC (CLK 15, CMD 14, D0-D3 16/17/12/13), FAT32 |
 
-La référence d'écho reste sur le slot TDM 1 (vérifié : avec un son de 440 Hz, slot 1 à 2682 de RMS contre ~290 sur
-les micros, sortie AEC à 56). L'AEC esp-sr tourne sur le cœur 1 (~5 ms par bloc de 16 ms).
+The echo reference stays on TDM slot 1 (checked: with a 440 Hz tone, slot 1 at 2682 RMS against ~290 on the mics,
+AEC output at 56). The esp-sr AEC runs on core 1 (~5 ms per 16 ms block).
 
-## Plan de la mémoire flash (16 Mo)
+## Flash memory map (16 MB)
 
-| Adresse    | Taille     | Contenu                                                    |
+| Address    | Size       | Contents                                                   |
 |------------|------------|------------------------------------------------------------|
 | `0x0`      |            | bootloader                                                 |
-| `0x8000`   |            | table des partitions (`partitions.csv`)                    |
-| `0x9000`   | `0x6000`   | NVS : Wi-Fi, URL du relais, jetons (`secrets/nvs_cfg.bin`) |
+| `0x8000`   |            | partition table (`partitions.csv`)                         |
+| `0x9000`   | `0x6000`   | NVS: Wi-Fi, relay URL, tokens (`secrets/nvs_cfg.bin`)      |
 | `0x10000`  | `0x300000` | application `avatar_fw.bin`                                |
-| `0x310000` | `0xCF0000` | pack d'animation `avatar.tdv` 360 px (format TDV1)         |
+| `0x310000` | `0xCF0000` | animation pack `avatar.tdv` 360 px (TDV1 format)           |
 
-## Pack d'animation 360 px
+## 360 px animation pack
 
-Le pack (`avatar.tdv`, format TDV1 : tuiles delta de 16 px en JPEG sur un décor commun) n'est pas dans ce dépôt.
-Il se fabrique à partir de clips vidéo de Lapinou avec les outils de `../tools` :
+The pack (`avatar.tdv`, TDV1 format: 16 px delta tiles in JPEG over a shared background) is not in this repo. It is
+made from video clips of Lapinoo with the tools in `../tools`:
 
-- `encode360.py ref.png out.tdv name=clip.mp4 ...` encode des clips (qui partent et finissent sur l'image de
-  référence) en un pack 360 px ; `--base` ajoute des boucles à un pack existant, `--key` fait un pack d'extras qui
-  s'enchaîne avec le pack en flash.
-- `resize_td.py pack466.tdv out 360` redimensionne un pack 466 px en 360 px.
-- `encode_td.py` est l'encodeur d'origine (466 px).
+- `encode360.py ref.png out.tdv name=clip.mp4 ...` encodes clips (which start and end on the reference picture) into
+  a 360 px pack; `--base` adds loops to an existing pack, `--key` makes an extras pack that chains with the pack in
+  flash.
+- `resize_td.py pack466.tdv out 360` resizes a 466 px pack to 360 px.
+- `encode_td.py` is the original encoder (466 px).
 
-Le pack en flash doit contenir au moins les boucles `neutre`, `endort`, `dodo` et `reveil`.
+The pack in flash must hold at least the loops `neutre`, `endort`, `dodo` and `reveil`.
 
-### Mettre à jour le pack par la carte SD
+### Updating the pack through the SD card
 
-Copie le fichier sur la carte (FAT32) sous `lapinoo/avatar.tdv`. Au démarrage, le firmware compare ce fichier à la
-partition `avatar` et, s'il diffère, le recopie en flash avant de jouer. Le journal série affiche aussi un banc de
-vitesse SD contre flash.
+Copy the file to the card (FAT32) as `lapinoo/avatar.tdv`. At startup, the firmware compares this file with the
+`avatar` partition and, if it differs, copies it to flash before playing. The serial log also shows an SD versus
+flash speed bench.
 
-## Polices
+## Fonts
 
-`main/font_title.h` (28 px), `font_bubble.h` (19 px) et `font_small.h` (13 px) sont des tables 4 bits produites par
-`../tools/make_font.py` depuis Fredoka SemiBold (SIL OFL 1.1, voir `main/OFL-Fredoka.txt`) :
+`main/font_title.h` (28 px), `font_bubble.h` (19 px) and `font_small.h` (13 px) are 4-bit tables made by
+`../tools/make_font.py` from Fredoka SemiBold (SIL OFL 1.1, see `main/OFL-Fredoka.txt`):
 
 ```bash
 python3 ../tools/make_font.py Fredoka-SemiBold.ttf 19 main/font_bubble.h FONT
@@ -61,9 +62,9 @@ python3 ../tools/make_font.py Fredoka-SemiBold.ttf 13 main/font_small.h FS
 python3 ../tools/make_font.py Fredoka-SemiBold.ttf 28 main/font_title.h FT
 ```
 
-Les cadrans du mode montre (`components/clockface`, partagé avec `firmware-43c`) ont leurs propres tables, à la
-taille de l'animation de chaque montre : chiffres seuls pour l'heure (`--only`), lettres accentuées ajoutées pour la
-date (`--extra`), par exemple pour la 06 :
+The watch mode faces (`components/clockface`, shared with `firmware-43c`) have their own tables, sized to each
+watch's animation: digits only for the time (`--only`), accented letters added for the date (`--extra`), for
+example for the 06:
 
 ```bash
 python3 ../tools/make_font.py Fredoka-SemiBold.ttf 80 components/clockface/font_clock_06.h FC --only "0123456789:"
@@ -71,91 +72,97 @@ python3 ../tools/make_font.py Fredoka-SemiBold.ttf 24 components/clockface/font_
 python3 ../tools/make_font.py Fredoka-SemiBold.ttf 31 components/clockface/font_num_06.h FN --only "0123456789"
 ```
 
-(85B : 68, 20 et 27 px ; 43C : 89, 25 et 35 px.)
+(85B: 68, 20 and 27 px; 43C: 89, 25 and 35 px.)
 
-## Mode montre
+## Watch mode
 
-« Affiche l'heure », « mode montre » : l'outil `mode_montre` de l'agent montre Lapinoo immobile avec l'heure, une fois
-sa phrase dite. Un appui long (1 s) au milieu de l'image l'ouvre aussi. Deux cadrans : aiguilles (une carotte pour
-les heures, une oreille pour les minutes), par défaut, ou grands chiffres avec la date. Un toucher au milieu passe de
-l'un à l'autre, `style` aussi ; le choix est gardé en NVS.
+"Show the time", "watch mode": the agent's `mode_montre` tool shows Lapinoo still with the time, once he has said
+his sentence. A long press (1 s) in the middle of the picture opens it too. Two faces: hands (a carrot for the
+hours, an ear for the minutes), by default, or big digits with the date. A touch in the middle switches from one to
+the other, `style` too; the choice is kept in NVS.
 
-- Pour la batterie : un dessin par minute, écran à 40 % de sa luminosité (15 % la nuit), micro non traité, Wi-Fi
-  coupé après le délai de grâce du sommeil. L'heure se décale de quelques pixels chaque minute (AMOLED).
-- De 8 h à 22 h : une petite histoire de la carte à chaque heure pile (elle compte dans les deux histoires du jour),
-  une surprise à 15, 30 et 45. La nuit, il dort à son bureau et rien ne joue.
-- Le bouton du haut quitte le mode montre et ouvre la conversation ; un toucher hors du milieu le quitte simplement ; un réveil ou
-  un minuteur aussi. Une fois demandé, c'est son état de repos : il y revient une minute après une conversation,
-  jusqu'à `mode_montre(actif=false)` ou une mise en sommeil.
-- L'heure : SNTP, et le fuseau que le relais envoie (message `clock`), celui de la ville de la personne.
-- Sur la 06, la date et la batterie remplacent les boutons sous l'image.
-- Console USB : `montre`, `montre aiguilles`, `montre chiffres`.
+- For the battery: one drawing per minute, screen at 40 % of its brightness (15 % at night), mic not processed,
+  Wi-Fi off after the sleep grace delay. The time shifts by a few pixels every minute (AMOLED).
+- From 8 am to 10 pm: a little story from the card on every hour (it counts as one of the day's two stories), a
+  surprise at 15, 30 and 45. At night, he sleeps at his desk and nothing plays.
+- The top button leaves watch mode and opens the conversation; a touch outside the middle simply leaves it; so does
+  an alarm or a timer. Once asked for, it is his resting state: he goes back to it one minute after a conversation,
+  until `mode_montre(actif=false)` or going to sleep.
+- The time: SNTP, and the time zone the relay sends (`clock` message), that of the person's city.
+- On the 06, the date and the battery replace the buttons under the picture.
+- USB console: `montre`, `montre aiguilles`, `montre chiffres`.
 
-## Carte microSD (FAT32, noms 8.3)
+## microSD card (FAT32, 8.3 names)
 
-| Fichier | Rôle |
-|---------|------|
-| `lapinoo/avatar.tdv` | nouveau pack d'animation : recopié en flash au démarrage s'il diffère |
-| `lapinoo/extras.tdv` | entrées au démarrage, surprises, météo, numéros (`spectacle`) |
-| `lapinoo/jeu.tdv`, `reglages.tdv`, `peintre.tdv`, `histoire.tdv` | scènes de jeu, réglages, peintre, histoire |
-| `lapinoo/snd/<boucle>.pcm` | son joué avec la boucle de même nom (PCM16 mono 16 kHz) |
-| `lapinoo/photos/pNN.jpg` | tableaux du chevalet (JPEG 360 px) |
-| `lapinoo/contes/cNN.mjp` + `cNN.pcm` | petites histoires sonorisées (`../tools/encode_story.py`) : 2 par jour au hasard (9 h-15 h, 15 h-21 h), et 1 fois sur 10 en touchant le tableau |
+| File | Role |
+|------|------|
+| `lapinoo/avatar.tdv` | new animation pack: copied to flash at startup if it differs |
+| `lapinoo/extras.tdv` | startup entrances, surprises, weather, acts (`spectacle`) |
+| `lapinoo/jeu.tdv`, `reglages.tdv`, `peintre.tdv`, `histoire.tdv` | game, settings, painter and story scenes |
+| `lapinoo/snd/<loop>.pcm` | sound played with the loop of the same name (PCM16 mono 16 kHz) |
+| `lapinoo/photos/pNN.jpg` | easel paintings (360 px JPEG) |
+| `lapinoo/contes/cNN.mjp` + `cNN.pcm` | little stories with sound (`../tools/encode_story.py`): 2 a day at random (9 am–3 pm, 3 pm–9 pm), and 1 time in 10 when touching the painting |
 | `lapinoo/msg/messages.txt` + `yNN`, `bNN`, `fNN`, `mNN` (`.mjp` + `.pcm`) | films outside the stories, one line `code name seconds` each. `y`/`b`: video messages from Yeeti and Bobaar, on two days in three between 10:00 and 19:30, each once before any comes back: a chime, he takes his smartphone out (`telprend`), the message, he puts it down (`telpose`), then a reaction: he answers his friend aloud (the relay opens the conversation), smiles (`sourire`) or laughs (`rire`), or nothing. `f`: special days, the name says which (`anniv`: the person's birthday from the relay's memory, `valentin`, `paques`, `halloween`, `nicolas`, `noel`), once that day between 9:00 and 21:30. `m`: the weather (`pluie`, `neige`, `soleil`, `orage`) from the sky the relay sends: in the morning, when it changes (3 h at least) and after he has given the weather |
-| `lapinoo/msg/tel.mjp`, `telprend.mjp`, `telpose.mjp`, `sourire.mjp`/`.pcm`, `rire.mjp`/`.pcm` | around the messages. Lapinou also writes first, on one day in two between 8:00 and 22:00: smartphone out, `tel` loops silently under his voice, put down. When he asks a question, his friend's reply comes 10 to 40 min later (the film is chosen first and the relay has him ask a question it answers); a simple remark gets none. The values are the `SEND_*` and `REPLY_*` defines above `send_message()` in `main.c` |
+| `lapinoo/msg/tel.mjp`, `telprend.mjp`, `telpose.mjp`, `sourire.mjp`/`.pcm`, `rire.mjp`/`.pcm` | around the messages. Lapinoo also writes first, on one day in two between 8:00 and 22:00: smartphone out, `tel` loops silently under his voice, put down. When he asks a question, his friend's reply comes 10 to 40 min later (the film is chosen first and the relay has him ask a question it answers); a simple remark gets none. The values are the `SEND_*` and `REPLY_*` defines above `send_message()` in `main.c` |
 | `lapinoo/snd/notif.pcm` | the short chime when a message arrives |
 
-`../tools/sd_upload.py PORT fichier [nom]` copie un fichier sur la carte par l'USB, sans la retirer
-(`--dir snd *.pcm` pour les sons). Sans carte, la montre fonctionne avec le seul pack en flash.
+`../tools/sd_upload.py PORT file [name]` copies a file to the card over USB, without taking it out (`--dir snd *.pcm`
+for the sounds). Without a card, the watch runs on the pack in flash alone.
 
-## Compiler
+## Build
 
-ESP-IDF **v5.5** (testé avec 5.5.4). Sur macOS avec Homebrew par exemple :
+ESP-IDF **v5.5** (tested with 5.5.4). On macOS with Homebrew, for example:
 
 ```bash
 . ~/esp/esp-idf-v5.5.4/export.sh
 idf.py build
 ```
 
-## Générer la configuration (`secrets/nvs_cfg.bin`)
+For the 06 (`sdkconfig.defaults.06`, `partitions-06.csv`, 32 MB flash):
 
-1. Copie `secrets/wifi.env.example` en `secrets/wifi.env`. Remplis le Wi-Fi (un second réseau est optionnel) et
-   `RELAY_URL`, l'adresse du relais (`wss://…/ws` derrière un tunnel, ou `ws://<ip>:8780/ws` sur le réseau local).
-2. Le script lit `DEVICE_TOKEN` (et, si tu protèges le relais par Cloudflare Access, `CF_ACCESS_CLIENT_ID` et
-   `CF_ACCESS_CLIENT_SECRET`) dans `../relay/.env`, ou dans le fichier indiqué par `RELAY_ENV=…`.
-3. Lance-le avec l'environnement ESP-IDF chargé (il utilise `nvs_partition_gen`) :
+```bash
+idf.py -B build06 -DLAPINOO_BOARD=06 -DSDKCONFIG=build06/sdkconfig -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.06" build
+```
+
+## Generate the configuration (`secrets/nvs_cfg.bin`)
+
+1. Copy `secrets/wifi.env.example` to `secrets/wifi.env`. Fill in the Wi-Fi (a second network is optional) and
+   `RELAY_URL`, the relay's address (`wss://…/ws` behind a tunnel, or `ws://<ip>:8780/ws` on the local network).
+2. The script reads `DEVICE_TOKEN` (and, if you protect the relay with Cloudflare Access, `CF_ACCESS_CLIENT_ID` and
+   `CF_ACCESS_CLIENT_SECRET`) from `../relay/.env`, or from the file given by `RELAY_ENV=…`.
+3. Run it with the ESP-IDF environment loaded (it uses `nvs_partition_gen`):
 
 ```bash
 python3 tools/make_cfg.py
 ```
 
-Il écrit `secrets/nvs_cfg.bin` sans afficher de valeur. Le dossier `secrets/` est exclu par `.gitignore`.
+It writes `secrets/nvs_cfg.bin` without printing any value. The `secrets/` folder is excluded by `.gitignore`.
 
-Sans Wi-Fi connu à portée, la montre ouvre un réseau `LAPINOO-XXXX` et une page de configuration sur
-<http://192.168.4.1> pour en choisir un. Le Wi-Fi saisi là est gardé en NVS.
+With no known Wi-Fi in range, the watch opens a `LAPINOO-XXXX` network and a setup page at <http://192.168.4.1> to
+pick one. The Wi-Fi entered there is kept in NVS.
 
-## Installer
+## Install
 
-La carte se flashe par son port USB-C natif (`/dev/cu.usbmodem…` sur macOS). Si tu as plusieurs cartes ESP32,
-vérifie la MAC avant d'écrire (`esptool.py --port … read_mac`).
+The board is flashed through its native USB-C port (`/dev/cu.usbmodem…` on macOS). If you have several ESP32
+boards, check the MAC before writing (`esptool.py --port … read_mac`).
 
 ```bash
 esptool.py --chip esp32s3 --port /dev/cu.usbmodemXXXX --baud 921600 write_flash 0x0 build/bootloader/bootloader.bin 0x8000 build/partition_table/partition-table.bin 0x9000 secrets/nvs_cfg.bin 0x10000 build/avatar_fw.bin 0x310000 avatar.tdv
 ```
 
-Application seule :
+Application only:
 
 ```bash
 esptool.py --chip esp32s3 --port /dev/cu.usbmodemXXXX --baud 921600 write_flash 0x10000 build/avatar_fw.bin
 ```
 
-## Console USB
+## USB console
 
-Sur le port série USB, des lignes de texte pilotent la montre pour les tests : `b` (bouton), `t <texte>` (message
-tapé comme s'il était dit), `tap x y` (toucher), `portal` (portail Wi-Fi), `wifireset`.
+On the USB serial port, lines of text drive the watch for testing: `b` (button), `t <text>` (typed message, as if
+spoken), `tap x y` (touch), `portal` (Wi-Fi portal), `wifireset`.
 
-## Revenir au firmware d'usine
+## Back to the factory firmware
 
-Le firmware d'usine se télécharge sur <https://hub.waveshare.com/projects/WS-PB29V2HJ?device=ESP32-S3-Touch-LCD-1.85B>
-(sources : <https://github.com/waveshareteam/ESP32-S3-Touch-LCD-1.85B>). Efface la flash, puis écris le BIN fusionné
-à `0x0`.
+The factory firmware can be downloaded from <https://hub.waveshare.com/projects/WS-PB29V2HJ?device=ESP32-S3-Touch-LCD-1.85B>
+(sources: <https://github.com/waveshareteam/ESP32-S3-Touch-LCD-1.85B>). Erase the flash, then write the merged BIN
+at `0x0`.
