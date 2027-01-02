@@ -461,7 +461,7 @@ static void watch_mode(bool have_sleep)
         int m = known ? lt.tm_hour * 60 + lt.tm_min : 0;   // a few pixels of drift against burn-in
         struct tm t = lt;
         if (!known) { t.tm_hour = 0; t.tm_min = 0; }
-        clock_draw(s_fb, FB_W, LCD_W, s_clock_bg, &t, s_watch_style, false, m % 5 - 2, (m / 5) % 5 - 2, known);
+        clock_draw(s_fb, FB_W, LCD_W, s_clock_bg, &t, s_watch_style, net_lang_en(), m % 5 - 2, (m / 5) % 5 - 2, known);
         lcd_push(0, 0, LCD_W, LCD_H);
         lcd_brightness(night ? 0x26 : 0x66);   // 15 % at night, 40 % by day
         if (first) ESP_LOGI(TAG, "watch face up (%s, %s)", known ? "clock set" : "clock not set yet", night ? "night" : "day");

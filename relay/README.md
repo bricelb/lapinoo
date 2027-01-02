@@ -106,7 +106,7 @@ The path is the watch's (token, relay, agent). The mic is muted while Lapinoo sp
 
 - Lapinoo remembers who is talking to him and a few dozen facts per person (tools `memoriser`, `oublier`,
   `souvenirs`, `changer_utilisateur`, `langue`) in `data/memoire.json`, a file you can read and edit by hand.
-- He speaks French or English depending on the person, and remembers their language.
+- Language: as soon as someone speaks English to a character, everything goes on in English (conversations with Lapinou and Yeeti, the duo's scenes and lines, video messages, screens, recorded phrases) until someone speaks French again. One language for the whole household, kept in `data/memoire.json` (`langue`) and sent to every watch as `{"type":"lang","code":"en"}` with each hello and on each change.
 - The first sentence varies with the time since the last chat. After a long pause, he checks who woke him up; if it
   is `OWNER_NAME`, he gets the next appointment and the latest email to talk about them. `VARIED_GREETING=0` keeps
   the agent's fixed sentence.

@@ -1912,7 +1912,8 @@ void app_main(void)
                 next_surprise = now + (usb ? 60 + esp_random() % 120 : 55 + esp_random() % 25) * 1000000LL;
                 if (esp_random() % 4 == 0) {   // sometimes a little tune instead (mus1..mus6)
                     char m[8];
-                    snprintf(m, sizeof(m), "mus%u", (unsigned)(1 + esp_random() % 6));
+                    // mus6 is his carrot song, sung in French: not when the household speaks English
+                    snprintf(m, sizeof(m), "mus%u", (unsigned)(1 + esp_random() % (net_lang_en() ? 5 : 6)));
                     sfx_play(m);
                 } else if (play_extra(false)) continue;
             }
