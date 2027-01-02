@@ -15,6 +15,14 @@ static const char *TAG = "motion";
 static i2c_master_dev_handle_t s_imu;
 static volatile bool s_settled_evt, s_shake_evt;
 static volatile int64_t s_last_move;
+// a flick of the wrist (turning it to read the time): a change of at least s_flick in 200 ms (8192 per g, summed
+// over the three axes; a slow turn changes ~2000-3000, a brisk one 5000 and more). USB console "reglage flick N".
+#define FLICK_DEFAULT 4500
+static volatile int s_flick = FLICK_DEFAULT;
+static volatile bool s_flick_evt;
+void motion_set_flick(int v) { if (v >= 500 && v <= 30000) s_flick = v; }
+int motion_flick_threshold(void) { return s_flick; }
+bool motion_flick(void) { if (!s_flick_evt) return false; s_flick_evt = false; return true; }
 
 static esp_err_t wr(uint8_t reg, uint8_t v)
 {
@@ -38,6 +46,8 @@ static void motion_task(void *arg)
         px = x; py = y; pz = z;
         if (!have) { have = true; continue; }
         int64_t now = esp_timer_get_time();
+        if (dv >= s_flick) s_flick_evt = true;
+        if (dv > 2500) ESP_LOGD(TAG, "jolt %d (flick from %d)", (int)dv, s_flick);
         if (dv > 6000) {   // ~0.7 g jolt
             hits[nh++ % 3] = now;
             int64_t oldest = hits[nh % 3];

@@ -23,10 +23,12 @@ static const char *const s_gest[] = {"telprend", "telpose", "sourire", "rire"}; 
 static bool s_has_gest[4];
 char g_msg_req[32];
 
+static void bday_load(void);
 static void scan(void)
 {
     if (s_n >= 0) return;
     s_n = 0;
+    bday_load();
     if (!sd_mounted()) return;
     FILE *f = fopen(DIR "/messages.txt", "r");
     char line[96];
@@ -108,7 +110,20 @@ void msg_mark_seen(const char *code)
 
 // ---- special days
 static int s_bday_mon = -1, s_bday_day = -1;   // the user's birthday, from the relay (memory)
-void msg_set_birthday(int mon, int day) { s_bday_mon = mon; s_bday_day = day; }
+// kept in NVS: on battery (no Wi-Fi at rest) the relay may not be reached again before the day comes
+void msg_set_birthday(int mon, int day)
+{
+    if (mon == s_bday_mon && day == s_bday_day) return;
+    s_bday_mon = mon; s_bday_day = day;
+    nvs_handle_t h;
+    if (nvs_open("ui", NVS_READWRITE, &h) == ESP_OK) { nvs_set_i16(h, "bday", mon < 0 ? -1 : mon * 32 + day); nvs_commit(h); nvs_close(h); }
+}
+static void bday_load(void)
+{
+    nvs_handle_t h; int16_t v = -1;
+    if (nvs_open("ui", NVS_READONLY, &h) == ESP_OK) { nvs_get_i16(h, "bday", &v); nvs_close(h); }
+    if (v >= 0) { s_bday_mon = v / 32; s_bday_day = v % 32; }
+}
 
 static void easter(int y, int *mon, int *day)   // Gregorian Easter Sunday (anonymous algorithm)
 {

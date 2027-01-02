@@ -262,6 +262,8 @@ static audio_frame_cb_t s_frame_cb;
 void audio_set_frame_cb(audio_frame_cb_t cb) { s_frame_cb = cb; }
 static volatile bool s_aec_paused;
 void audio_aec_pause(bool p) { s_aec_paused = p; }   // a story plays: nobody listens, give the core to its decoder
+static volatile bool s_aec_idle;
+void audio_aec_idle(bool p) { s_aec_idle = p; }       // battery, no conversation: nobody listens either
 
 static void mic_task(void *arg)
 {
@@ -279,7 +281,7 @@ static void mic_task(void *arg)
     int64_t us_aec = 0;
     for (;;) {
         if (esp_codec_dev_read(s_mic, in, chunk * MIC_CH * 2) != ESP_CODEC_DEV_OK) { vTaskDelay(1); continue; }
-        if (s_aec_paused) { fill = 0; continue; }   // keep draining the capture, skip the AEC
+        if (s_aec_paused || s_aec_idle) { fill = 0; continue; }   // keep draining the capture, skip the AEC
         int64_t t0 = esp_timer_get_time();
         afe_aec_process(aec, in, out);
         us_aec += esp_timer_get_time() - t0;

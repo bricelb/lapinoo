@@ -23,6 +23,7 @@ bool tools_run(const char *name, cJSON *params, char *result, size_t n);
 extern volatile bool g_ringing, g_ring_ack;   // an alarm is ringing locally / the user stopped it (tap or button)
 
 // watch mode: Lapinoo still with the time (main.c draws it); asked by the agent's mode_montre tool
+extern volatile bool g_clock_net;      // the time came from the network (SNTP or the relay) since the start
 extern volatile bool g_watch;          // the watch face is on screen
 extern volatile bool g_watch_req;      // enter it once his sentence has been spoken
 extern volatile int g_watch_style;     // -1 = keep, else CLOCK_DIGITS / CLOCK_HANDS
