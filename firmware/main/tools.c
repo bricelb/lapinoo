@@ -32,6 +32,9 @@ volatile bool g_game, g_bravo, g_story, g_rate, g_story_close;
 volatile int64_t g_settings_t;
 volatile int64_t g_zoe_t;
 char g_show[12];
+volatile bool g_phone;        // agent's telephone tool: the smartphone film plays while he speaks to his friend
+char g_meteo_told[12];        // the weather he just gave (meteo tool): its film may follow the conversation
+volatile int64_t g_meteo_told_t;
 volatile bool g_show_early;   // the show may play while its answer comes in (the weather)
 char g_ring_text[160];        // what the agent should announce when an alarm rings
 volatile bool g_ring_pending;
@@ -106,6 +109,15 @@ bool tools_run(const char *name, cJSON *p, char *res, size_t n)
         snprintf(res, n, on ? "Lapinou a ouvert son livre d'histoires" : "retour au bureau");
         return true;
     }
+    if (!strcmp(name, "telephone")) {   // he answers a video message (or sends one) with his smartphone
+        cJSON *a = cJSON_GetObjectItem(p, "actif");
+        bool on = !a || cJSON_IsTrue(a) || (cJSON_IsString(a) && (!strcasecmp(a->valuestring, "true") || !strcasecmp(a->valuestring, "oui")));
+        g_phone = on;
+        if (on) { g_game = false; g_story = false; }
+        snprintf(res, n, on ? "Lapinou filme sa réponse avec son smartphone : parle maintenant à ton ami, comme dans un message vidéo"
+                            : "smartphone rangé");
+        return true;
+    }
     if (!strcmp(name, "rate")) {
         g_rate = true;
         snprintf(res, n, "Lapinou fait une petite moue compatissante");
@@ -119,6 +131,8 @@ bool tools_run(const char *name, cJSON *p, char *res, size_t n)
             if (*v >= 'a' && *v <= 'z') g_show[k++] = *v;
         g_show[k] = 0;
         g_show_early = true;
+        snprintf(g_meteo_told, sizeof(g_meteo_told), "%s", g_show);
+        g_meteo_told_t = esp_timer_get_time();
         snprintf(res, n, "Lapinou mime le temps (%s) pendant que tu donnes la météo : dis-la maintenant, en une ou deux phrases", g_show);
         return true;
     }

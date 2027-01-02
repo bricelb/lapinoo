@@ -150,7 +150,15 @@ bool story_play(const story_io_t *io, int k)
     if (k >= n_st) return false;
     s_last = k;
     char p[48];
-    snprintf(p, sizeof(p), DIR "/c%02d.mjp", k + 1);
+    snprintf(p, sizeof(p), DIR "/c%02d", k + 1);
+    return film_play(io, p, 0);
+}
+
+bool film_play(const story_io_t *io, const char *base, int flags)
+{
+    char p[64];
+    if (flags & FILM_KEEP_AUDIO) flags |= FILM_SILENT;
+    snprintf(p, sizeof(p), "%s.mjp", base);
     dec_t d = {.size = io->size, .got = {-1, -1}, .rgot = {-1, -1}};
     FILE *snd = NULL;
     uint32_t *off = NULL;
@@ -172,8 +180,8 @@ bool story_play(const story_io_t *io, int k)
     jpeg_dec_config_t jc = DEFAULT_JPEG_DEC_CONFIG();
     jc.output_type = JPEG_PIXEL_FORMAT_RGB565_BE;
     if (jpeg_dec_open(&jc, &d.jd) != JPEG_ERR_OK) goto out;
-    snprintf(p, sizeof(p), DIR "/c%02d.pcm", k + 1);
-    snd = fopen(p, "rb");   // no sound: the film plays on the clock alone
+    snprintf(p, sizeof(p), "%s.pcm", base);
+    snd = flags & FILM_SILENT ? NULL : fopen(p, "rb");   // no sound: the film plays on the clock alone
     d.go = xSemaphoreCreateBinary();
     d.done = xSemaphoreCreateBinary();
     d.rgo = xSemaphoreCreateBinary();
@@ -186,11 +194,11 @@ bool story_play(const story_io_t *io, int k)
         goto out_dec;
     }
 
-    ESP_LOGI(TAG, "story %d: %d frames at %d fps%s | dma free %u largest %u, internal free %u", k + 1, d.n, fps, snd ? "" : " (no sound)",
+    ESP_LOGI(TAG, "%s: %d frames at %d fps%s | dma free %u largest %u, internal free %u", base, d.n, fps, snd ? "" : " (no sound)",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
-    audio_sfx_set_voice(false);
-    audio_aec_pause(true);
+    bool own_audio = !(flags & FILM_KEEP_AUDIO);   // a looping film under his voice leaves the sound alone
+    if (own_audio) { audio_sfx_set_voice(false); audio_aec_pause(true); }
     int64_t t0 = esp_timer_get_time(), written_ms = 0;
     bool snd_end = !snd, stopped = false;
     int skipped = 0, pushed = 0;
@@ -210,6 +218,9 @@ bool story_play(const story_io_t *io, int k)
         }
         int next = d.want + 1;   // after the frame just decoded (shown or not)
         if (next < target) { skipped += target - next; next = target; }   // late: catch up with the sound
+        if (next >= d.n && (flags & FILM_LOOP)) {   // a loop: again from the first frame, on a fresh clock
+            next = 0; t0 = esp_timer_get_time();
+        }
         bool last = next >= d.n;
         if (!last) { d.want = next; d.slot = s ^ 1; xSemaphoreGive(d.go); }   // decode the next one while this one is sent
         if (f >= 0) { int64_t tp = esp_timer_get_time(); io->push(0, 0, io->size, io->size); us_push += esp_timer_get_time() - tp; pushed++; }
@@ -220,7 +231,7 @@ bool story_play(const story_io_t *io, int k)
         for (;;) {
             refill(snd, pcm, &snd_end, &written_ms);
             at = snd ? written_ms - audio_sfx_buffered_ms() : (esp_timer_get_time() - t0) / 1000;
-            if (at * fps / 1000 >= next || (snd && audio_sfx_buffered_ms() == 0 && snd_end)) break;
+            if (next == 0 || at * fps / 1000 >= next || (snd && audio_sfx_buffered_ms() == 0 && snd_end)) break;
             if (io->stop && io->stop()) { stopped = true; break; }
             esp_task_wdt_reset();
             vTaskDelay(pdMS_TO_TICKS(5));
@@ -231,11 +242,10 @@ bool story_play(const story_io_t *io, int k)
         }
     }
     // (no decode is pending here: each turn starts by taking the one it asked for)
-    if (!stopped) while (audio_sfx_buffered_ms() > 0 && !(io->stop && io->stop())) vTaskDelay(pdMS_TO_TICKS(20));
-    audio_sfx_flush();
-    audio_aec_pause(false);
+    if (!stopped && own_audio) while (audio_sfx_buffered_ms() > 0 && !(io->stop && io->stop())) vTaskDelay(pdMS_TO_TICKS(20));
+    if (own_audio) { audio_sfx_flush(); audio_aec_pause(false); }
     int dn = pushed + skipped > 0 ? pushed + skipped : 1, pn = pushed ? pushed : 1;
-    ESP_LOGI(TAG, "story %d %s after %lld ms, %d shown, %d skipped | card wait %.1f decode %.1f push %.1f ms per frame", k + 1,
+    ESP_LOGI(TAG, "%s %s after %lld ms, %d shown, %d skipped | card wait %.1f decode %.1f push %.1f ms per frame", base,
              stopped ? "stopped" : "over", (long long)((esp_timer_get_time() - t0) / 1000), pushed, skipped,
              d.us_read / 1000.0 / dn, d.us_dec / 1000.0 / dn, us_push / 1000.0 / pn);
     played = true;

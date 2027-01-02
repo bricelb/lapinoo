@@ -12,6 +12,9 @@ extern volatile int64_t g_settings_t;
 extern volatile int64_t g_zoe_t;
 extern volatile bool g_show_early;     // that show may play while its answer comes in (the weather)
 extern char g_show[12];               // agent's spectacle tool: a little show from the card, once the answer is spoken       // relay's zoetrope tool ran: the painter scene  // last watch setting / watch info tool: shows the levers-and-knobs scene    // game scene (rattle) / play the "bravo" loop once     // agent asked to sleep (go_to_sleep)
+extern volatile bool g_phone;         // telephone tool: the smartphone film while he records his answer
+extern char g_meteo_told[12];         // the weather of the last meteo tool call, and when (esp_timer us)
+extern volatile int64_t g_meteo_told_t;
 extern char g_ring_text[160];
 extern volatile bool g_ring_pending;
 void tools_init(void);

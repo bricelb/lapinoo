@@ -44,6 +44,7 @@
 #include "nvs_flash.h"
 #include "motion.h"
 #include "story.h"
+#include "msg.h"
 #include "clockface.h"
 
 #if defined(BOARD_06)
@@ -998,6 +999,69 @@ static void story_day_save(int yday, int n)
 
 static void stories_told_add(int yday) { story_day_save(yday, story_day_load(yday) + 1); }
 
+// ---------------------------------------------------------------- films from msg/ on the card (msg.c)
+static bool play_film(const char *code)   // a special day, the weather, a message: like a story (a tap ends it)
+{
+    if (s_sfx_on || !msg_name(code)) return false;
+    char base[48];
+    msg_path(code, base, sizeof(base));
+    story_io_t io = {.fb = s_fb, .stride = FB_W, .size = LCD_W, .push = lcd_push, .stop = story_stop};
+    s_story_tapped = false;
+    bool ok = film_play(&io, base, 0);
+    if (ok) {
+        s_cur_cat = -2;
+        play(&s_loops[s_key], false);   // back to the rabbit
+    }
+    return ok;
+}
+
+// a video message from a friend: a little chime, the film, then he comments on it and answers it aloud
+// (a conversation the relay opens with what the message shows). A tap during the film skips it all.
+static bool play_message(const char *code)
+{
+    const char *name = msg_name(code);
+    if (!name || s_sfx_on) return false;
+    ESP_LOGI(TAG, "video message %s (%s)", code, name);
+    s_next_voice = false;
+    sfx_play_ex("notif", true);   // (when the card has it)
+    for (int i = 0; i < 150 && s_sfx_on; i++) vTaskDelay(pdMS_TO_TICKS(20));
+    if (!play_film(code)) return false;
+    msg_mark_seen(code);
+    if (!s_story_tapped && !g_sleep && !net_session_active() && !net_open_message(code, name))
+        ESP_LOGW(TAG, "video message seen offline: no answer");
+    return true;
+}
+
+// the agent's telephone tool: he films his answer on his smartphone, the film loops under his voice and ends
+// 2.5 s after he has stopped speaking (or a tap, or the end of the conversation)
+static int64_t s_phone_t0, s_phone_quiet;
+static bool s_phone_spoke;
+static bool phone_stop(void)
+{
+    ui_tap_t t;
+    if (ui_get_tap(&t, 0)) return true;
+    if (!g_phone || !net_session_active() || g_sleep || g_ringing) return true;
+    int64_t now = esp_timer_get_time();
+    if (audio_play_buffered_ms() > 0 || audio_speech_held() || audio_answer_open()) { s_phone_spoke = true; s_phone_quiet = now; }
+    if (s_phone_spoke && now - s_phone_quiet > 2500000) return true;
+    return now - s_phone_t0 > (s_phone_spoke ? 120 : 25) * 1000000LL;
+}
+
+static void play_phone(void)
+{
+    char base[48];
+    msg_path("tel", base, sizeof(base));
+    story_io_t io = {.fb = s_fb, .stride = FB_W, .size = LCD_W, .push = lcd_push, .stop = phone_stop};
+    s_phone_t0 = s_phone_quiet = esp_timer_get_time();
+    s_phone_spoke = false;
+    ESP_LOGI(TAG, "smartphone: on");
+    film_play(&io, base, FILM_LOOP | FILM_KEEP_AUDIO);
+    ESP_LOGI(TAG, "smartphone: off");
+    g_phone = false;
+    s_cur_cat = -2;
+    play(&s_loops[s_key], false);
+}
+
 // "Power Off": screen, sound and Wi-Fi off, deep sleep until the top button is pressed (then a fresh start)
 static void power_off(void)
 {
@@ -1535,6 +1599,10 @@ void app_main(void)
                 if (play_show(nm)) continue;
             }
         }
+        if (g_phone) {   // he answers a message on his smartphone
+            if (net_session_active() && !g_sleep && msg_has_phone()) { play_phone(); continue; }
+            g_phone = false;
+        }
         {   // close the story book once the story has been told (quiet for 2.5 s)
             static int64_t quiet, asked;
             static bool spoke;
@@ -1621,6 +1689,68 @@ void app_main(void)
                     told++;
                     story_day_save(day, told);
                     if (play_story()) continue;
+                }
+            }
+        }
+        {   // films from msg/: the special day's film, the weather now (in the morning, when it changes, and after
+            // he has given the weather), and on two days in three a video message from Yeeti or Bobaar
+            static int day = -1, fete_min, wx_min, msg_min;
+            static bool msg_day;
+            static char wx_last[12];
+            static int64_t wx_last_t, film_t;
+            time_t t = time(NULL);
+            struct tm lt;
+            localtime_r(&t, &lt);
+            int64_t now = esp_timer_get_time();
+            bool known = lt.tm_year > 124;
+            if (known && lt.tm_yday != day) {
+                day = lt.tm_yday;
+                fete_min = 9 * 60 + esp_random() % 150;       // 9:00 - 11:30
+                wx_min = 8 * 60 + 30 + esp_random() % 120;    // 8:30 - 10:30
+                msg_min = 10 * 60 + esp_random() % 570;       // 10:00 - 19:30 (missed while asleep: until 20:30)
+                msg_day = esp_random() % 3 != 0;
+            }
+            int m = lt.tm_hour * 60 + lt.tm_min;
+            bool idle = known && c == CAT_IDLE && s_cats == &s_flash_cats && !net_session_active() && !net_duo_busy() && !g_sleep &&
+                        !g_game && !g_story && !g_ringing && !s_sfx_on && audio_play_buffered_ms() == 0;
+            bool gap = !film_t || now - film_t > 10 * 60000000LL;   // never two films in a row
+            const char *code;
+            char pick[8];
+            if (g_msg_req[0] && !g_sleep && !net_session_active()) {   // USB tests
+                char req[32];
+                snprintf(req, sizeof(req), "%s", g_msg_req);
+                g_msg_req[0] = 0;
+                if (!strncmp(req, "ciel ", 5)) msg_set_weather(req + 5);
+                else if (!strncmp(req, "film ", 5)) { if (play_film(req + 5)) continue; }
+                else if (req[3] == ' ' ? play_message(req + 4) : (msg_pick(pick, sizeof(pick)) && play_message(pick))) { film_t = now; continue; }
+            } else if (idle && known) {
+                const char *sky = msg_weather_now(), *wx = msg_weather_film(sky);
+                int wx_n = msg_today("wx_n", &lt);
+                if (gap && m >= fete_min && m < 21 * 60 + 30 && (code = msg_fete_today(&lt)) && !msg_today("fete", &lt)) {
+                    msg_today_add("fete", &lt);
+                    film_t = now;
+                    if (play_film(code)) continue;
+                } else if (g_meteo_told[0] && now - g_meteo_told_t < 180000000LL && m >= 8 * 60 && m < 21 * 60 + 30 &&
+                           net_last_activity() > g_meteo_told_t) {   // he has just given the weather: its film, once
+                    code = msg_weather_film(g_meteo_told);
+                    snprintf(wx_last, sizeof(wx_last), "%s", g_meteo_told);
+                    g_meteo_told[0] = 0;
+                    if (code) {
+                        wx_last_t = film_t = now;
+                        msg_today_add("wx_n", &lt);
+                        if (play_film(code)) continue;
+                    }
+                } else if (gap && wx && m >= wx_min && m < 21 * 60 && wx_n < 3 &&
+                           (!wx_n || (strcmp(sky, wx_last) && now - wx_last_t > 3 * 3600000000LL))) {
+                    snprintf(wx_last, sizeof(wx_last), "%s", sky);
+                    wx_last_t = film_t = now;
+                    msg_today_add("wx_n", &lt);
+                    if (play_film(wx)) continue;
+                } else if (gap && msg_day && m >= msg_min && m < 20 * 60 + 30 && net_online() && !msg_today("msg_n", &lt) &&
+                           msg_pick(pick, sizeof(pick))) {
+                    msg_today_add("msg_n", &lt);
+                    film_t = now;
+                    if (play_message(pick)) continue;
                 }
             }
         }
