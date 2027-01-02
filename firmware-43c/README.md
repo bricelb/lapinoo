@@ -18,6 +18,8 @@ What it does:
 - voice compressed as IMA ADPCM both ways (4 times less data than 16-bit PCM), whole sentences sent to the relay,
   and a voice buffer that grows as much as the Wi-Fi allows;
 - local tools: volume, sleep, time (SNTP), timers and alarms that survive a restart;
+- the stopwatch and timer screen, with Yeeti behind the time (see "Stopwatch and timer" in
+  [`../firmware/README.md`](../firmware/README.md)); USB console: `chrono`, `minuteur N`, `tap x y`;
 - touch screen: touching the character opens the volume choice (mute, 25 %, 50 %, 75 %, max) and sleep.
 
 It has no microSD card, no scenes (game, story, painter, settings), no Wi-Fi portal and no battery gauge: see the

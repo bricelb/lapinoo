@@ -92,6 +92,29 @@ the other, `style` too; the choice is kept in NVS.
 - On the 06, the date and the battery replace the buttons under the picture.
 - USB console: `montre`, `montre aiguilles`, `montre chiffres`.
 
+## Stopwatch and timer
+
+"Start a stopwatch", "lance un chrono", "set a timer for 5 minutes", "mets un minuteur de 10 minutes": the agent's
+`chrono` and `set_timer` tools show Lapinoo still (darker) with the time big in the middle, `hh:mm:ss` (the stopwatch adds tenths, `.d`), and four
+round buttons on the diagonals: Start (top left), Pause (top right), Stop (bottom left), Reset (bottom right). A
+button that does nothing at that moment is greyed. Drawn by `components/clockface` (`timer_draw`), counted by
+`chrono.c`, on the watch only: once started, both run without Wi-Fi.
+
+- Start starts, or resumes after Pause; after Stop or the end it starts again from zero (stopwatch) or from the
+  duration (timer). Pause freezes. Stop stops and keeps the time shown. Reset goes back to zero / to the duration.
+- A tap in the middle shows the watch face (the stopwatch or timer keeps running); the top button goes back to
+  Lapinou and opens the conversation. Left stopped or paused for 3 minutes, the screen goes to the watch face.
+- The timer's end brings its screen back from anywhere (watch face, asleep, another page), rings and blinks
+  "Terminé !" until a touch or the top button. It is not announced aloud: the screen says it. A running timer is
+  kept in NVS (`ui/tv`) and comes back after a restart. An older timer still running when a new one is set goes on
+  in the background list of timers and alarms.
+- By voice (`chrono` tool): `afficher`, `lancer` (from zero), `start`, `pause`, `stop`, `reset`, for the stopwatch
+  or the timer. `list_timers` and `cancel_timers` include them. Agents get both tools from `tools/chrono_tools.py`
+  (run in the relay container; it keeps every other tool).
+- The screen redraws only the digits' band once a second; on the 06 the strip under the picture shows the date and
+  the battery, as on the watch face.
+- USB console: `chrono`, `minuteur N` (a timer of N seconds).
+
 ### Power on the 06: USB and battery
 
 The AXP2101 power chip says whether USB is plugged in (register 0x00, bit 5, "VBUS good").
@@ -180,7 +203,7 @@ esptool.py --chip esp32s3 --port /dev/cu.usbmodemXXXX --baud 921600 write_flash 
 ## USB console
 
 On the USB serial port, lines of text drive the watch for testing: `b` (button), `t <text>` (typed message, as if
-spoken), `tap x y` (touch), `portal` (Wi-Fi portal), `wifireset`.
+spoken), `tap x y` (touch), `portal` (Wi-Fi portal), `wifireset`, `montre`, `chrono`, `minuteur N`.
 
 ## Back to the factory firmware
 

@@ -17,11 +17,12 @@
 #include "ui.h"
 #include "net.h"
 #include "tools.h"
+#include "clockface.h"
 
 static const char *TAG = "tools";
 
 #define MAX_ALARMS 8
-typedef struct { int64_t when; uint8_t kind; char label[40]; } alarm_t;   // kind 0 = timer, 1 = alarm
+typedef struct { int64_t when; uint8_t kind; char label[40]; } alarm_t;   // kind 0 = timer, 1 = alarm (2 = the shown timer, not kept)
 static alarm_t s_al[MAX_ALARMS];
 static int s_nal;
 volatile bool g_sleep_req;
@@ -131,11 +132,33 @@ bool tools_run(const char *name, cJSON *p, char *res, size_t n)
         return true;
     }
     if (!strcmp(name, "set_timer")) {
+        // the new timer is shown counting down (chrono.c, runs without the network or the clock); one already
+        // running goes on in the background list and still rings
         int s = num_param(p, "duration_seconds", 0);
         if (s <= 0 || s > 24 * 3600) { snprintf(res, n, "durée invalide"); return false; }
-        if (!clock_ok()) { snprintf(res, n, "horloge pas encore synchronisée, réessaie dans une minute"); return false; }
-        if (add((int64_t)time(NULL) + s, 0, str_param(p, "label")) < 0) { snprintf(res, n, "trop de minuteurs (8 max)"); return false; }
-        snprintf(res, n, "minuteur de %d min %d s lancé", s / 60, s % 60);
+        if (chrono_state(TV_TIMER) == TV_RUN || chrono_state(TV_TIMER) == TV_PAUSE) {
+            if (!clock_ok() || add((int64_t)time(NULL) + (chrono_ms(TV_TIMER) + 999) / 1000, 0, chrono_timer_label()) < 0)
+                ESP_LOGW(TAG, "the previous timer could not be kept");
+        }
+        chrono_timer_set((int64_t)s * 1000, str_param(p, "label"), true);
+        g_tv_req = TV_TIMER;
+        snprintf(res, n, "minuteur de %d h %d min %d s lancé, son décompte s'affiche sur la montre", s / 3600, s / 60 % 60, s % 60);
+        return true;
+    }
+    if (!strcmp(name, "chrono")) {   // the stopwatch (or the shown timer): show it, or press one of its buttons
+        const char *q = str_param(p, "quoi"), *a = str_param(p, "action");
+        int kind = q && !strncmp(q, "minut", 5) ? TV_TIMER : TV_CHRONO;
+        int b = !a ? -1 : !strcmp(a, "start") || !strcmp(a, "demarrer") ? TB_START : !strcmp(a, "pause") ? TB_PAUSE :
+                !strcmp(a, "stop") ? TB_STOP : !strcmp(a, "reset") ? TB_RESET : -1;
+        if (kind == TV_TIMER && chrono_timer_total_ms() <= 0) { snprintf(res, n, "aucun minuteur affiché : lance-le avec set_timer"); return false; }
+        if (a && !strcmp(a, "lancer")) { chrono_press(kind, TB_RESET); b = TB_START; }   // a new run, from zero / the duration
+        if (b >= 0) chrono_press(kind, b);
+        if (b == TB_STOP || b == TB_RESET) if (kind == TV_TIMER && g_ringing) g_ring_ack = true;
+        g_tv_req = kind;
+        int64_t ms = chrono_ms(kind), sec = kind == TV_TIMER ? (ms + 999) / 1000 : ms / 1000;
+        static const char *ST[] = {"à zéro", "en marche", "en pause", "arrêté", "terminé"};
+        snprintf(res, n, "%s affiché, %s, %02d:%02d:%02d", kind == TV_TIMER ? "minuteur" : "chronomètre", ST[chrono_state(kind)],
+                 (int)(sec / 3600), (int)(sec / 60 % 60), (int)(sec % 60));
         return true;
     }
     if (!strcmp(name, "set_alarm")) {
@@ -156,20 +179,34 @@ bool tools_run(const char *name, cJSON *p, char *res, size_t n)
         return true;
     }
     if (!strcmp(name, "list_timers")) {
-        if (!s_nal) { snprintf(res, n, "aucun minuteur ni réveil"); return true; }
         size_t o = 0;
+        int ts = chrono_state(TV_TIMER);
+        if (chrono_timer_total_ms() > 0 && ts != TV_ZERO) {
+            int64_t sec = (chrono_ms(TV_TIMER) + 999) / 1000;
+            o += snprintf(res, n, "minuteur affiché %s, reste %02d:%02d:%02d%s%s", ts == TV_RUN ? "en marche" : ts == TV_PAUSE ? "en pause" :
+                          ts == TV_STOP ? "arrêté" : "terminé", (int)(sec / 3600), (int)(sec / 60 % 60), (int)(sec % 60),
+                          chrono_timer_label()[0] ? " : " : "", chrono_timer_label());
+        }
+        if (chrono_state(TV_CHRONO) != TV_ZERO && o < n) {
+            int64_t sec = chrono_ms(TV_CHRONO) / 1000;
+            o += snprintf(res + o, n - o, "%schronomètre %s à %02d:%02d:%02d", o ? " ; " : "", chrono_state(TV_CHRONO) == TV_RUN ? "en marche" : "arrêté",
+                          (int)(sec / 3600), (int)(sec / 60 % 60), (int)(sec % 60));
+        }
+        if (!s_nal && !o) { snprintf(res, n, "aucun minuteur ni réveil"); return true; }
         for (int i = 0; i < s_nal && o < n; i++) {
             char w[48];
             fmt_when(s_al[i].when, w, sizeof(w));
-            o += snprintf(res + o, n - o, "%s%s %s%s%s", i ? " ; " : "", s_al[i].kind ? "réveil" : "minuteur", w,
+            o += snprintf(res + o, n - o, "%s%s %s%s%s", o ? " ; " : "", s_al[i].kind ? "réveil" : "minuteur", w,
                           s_al[i].label[0] ? " : " : "", s_al[i].label);
         }
         return true;
     }
     if (!strcmp(name, "cancel_timers")) {
-        int k = s_nal;
+        int k = s_nal + (chrono_timer_total_ms() > 0 && chrono_state(TV_TIMER) != TV_ZERO);
         s_nal = 0;
         save();
+        chrono_timer_clear();
+        if (g_ringing) g_ring_ack = true;
         snprintf(res, n, "%d minuteur(s) ou réveil(s) annulé(s)", k);
         return true;
     }
@@ -182,18 +219,18 @@ static void ring(const alarm_t *a)
 {
     // ring locally first, whatever the state (asleep, no conversation, no network): melody repeated until
     // a tap or the top button, or 60 s; the rabbit wakes up meanwhile. Then the agent announces it by voice.
-    ESP_LOGI(TAG, "%s rings: %s (asleep %d)", a->kind ? "alarm" : "timer", a->label, g_sleep);
+    ESP_LOGI(TAG, "%s rings: %s (asleep %d)", a->kind == 1 ? "alarm" : "timer", a->label, g_sleep);
     if (ui_level() == 0) ui_set_level(2, false);   // muted: ring at 50% anyway (not saved)
     if (net_lang_en())
         snprintf(g_ring_text, sizeof(g_ring_text), "[System] %s%s%s%s just rang. Announce it in one English sentence.",
-                 a->kind ? "The alarm" : "The timer", a->label[0] ? " \"" : "", a->label[0] ? a->label : "", a->label[0] ? "\"" : "");
+                 a->kind == 1 ? "The alarm" : "The timer", a->label[0] ? " \"" : "", a->label[0] ? a->label : "", a->label[0] ? "\"" : "");
     else
         snprintf(g_ring_text, sizeof(g_ring_text), "[Système] %s%s%s vient de sonner. Annonce-le en une phrase.",
-                 a->kind ? "Le réveil" : "Le minuteur", a->label[0] ? " « " : "", a->label[0] ? a->label : "");
+                 a->kind == 1 ? "Le réveil" : "Le minuteur", a->label[0] ? " « " : "", a->label[0] ? a->label : "");
     if (a->label[0] && !net_lang_en()) strlcat(g_ring_text, " »", sizeof(g_ring_text));
     g_ring_ack = false;
     g_ringing = true;
-    g_wake_req = g_sleep || g_watch;   // the display loop plays the wake-up animation (or leaves the watch face)
+    g_wake_req = g_sleep || (g_watch && !g_tv_on);   // the display loop wakes up (or leaves the watch face)
     int64_t t_end = esp_timer_get_time() + 60000000LL;
     while (!g_ring_ack && esp_timer_get_time() < t_end) {
         audio_melody();
@@ -203,15 +240,66 @@ static void ring(const alarm_t *a)
     audio_play_flush();
     g_ringing = false;
     ESP_LOGI(TAG, "ring stopped (%s)", g_ring_ack ? "acknowledged" : "60 s");
+    if (a->kind == 2) return;   // the shown timer: its screen says it, no voice announcement (often no Wi-Fi either)
     g_ring_pending = true;
     net_ring();
 }
 
+// the shown timer, kept in NVS while it runs (ui/tv: end time, duration, label), so a restart does not lose it
+typedef struct { int64_t end; int64_t total_ms; char label[40]; } tv_saved_t;
+
+static void tv_keep(void)
+{
+    static int last_state = -1;
+    static int64_t last_total = -1;
+    int st = chrono_state(TV_TIMER);
+    int64_t total = chrono_timer_total_ms();
+    if (st == last_state && total == last_total) return;
+    if (st == TV_RUN && !clock_ok()) return;   // (kept once the clock is known)
+    last_state = st; last_total = total;
+    nvs_handle_t h;
+    if (nvs_open("ui", NVS_READWRITE, &h) != ESP_OK) return;
+    if (st == TV_RUN) {
+        tv_saved_t t = {.end = (int64_t)time(NULL) + (chrono_ms(TV_TIMER) + 500) / 1000, .total_ms = total};
+        strlcpy(t.label, chrono_timer_label(), sizeof(t.label));
+        nvs_set_blob(h, "tv", &t, sizeof(t));
+    } else nvs_erase_key(h, "tv");
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+static void tv_restore(void)
+{
+    nvs_handle_t h;
+    tv_saved_t t;
+    size_t sz = sizeof(t);
+    if (nvs_open("ui", NVS_READONLY, &h) != ESP_OK) return;
+    esp_err_t e = nvs_get_blob(h, "tv", &t, &sz);
+    nvs_close(h);
+    if (e != ESP_OK || sz != sizeof(t) || !clock_ok()) return;
+    int64_t left = t.end - (int64_t)time(NULL);
+    if (left < -3600) return;   // missed by more than an hour (the watch was off)
+    t.label[sizeof(t.label) - 1] = 0;
+    chrono_timer_set(t.total_ms, t.label, true);
+    if (left * 1000 < t.total_ms) chrono_timer_left(left > 0 ? left * 1000 : 0);
+    ESP_LOGI(TAG, "shown timer restored, %lld s left", (long long)left);
+}
+
 static void sched_task(void *arg)
 {
-    for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        if (!clock_ok() || !s_nal) continue;
+    bool restored = false;
+    for (int tick = 0;; tick++) {
+        vTaskDelay(pdMS_TO_TICKS(250));
+        if (!restored && clock_ok()) { restored = true; tv_restore(); }
+        if (restored && tick % 4 == 0) tv_keep();
+        if (chrono_timer_due()) {   // the shown timer's end: its screen comes up (even from another page) and it rings
+            alarm_t a = {.kind = 2};
+            strlcpy(a.label, chrono_timer_label(), sizeof(a.label));
+            g_tv_req = TV_TIMER;
+            ring(&a);
+            continue;
+        }
+        if (tick % 4 || !clock_ok() || !s_nal) continue;
         int64_t now = time(NULL);
         for (int i = 0; i < s_nal; i++) {
             if (s_al[i].when > now) continue;

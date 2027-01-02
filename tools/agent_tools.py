@@ -81,9 +81,22 @@ TOOLS = [
     client_tool("rate", "Lapinou fait une petite moue compatissante puis encourage : appelle-le quand OWNER_NAME se trompe à un jeu, juste avant de donner la bonne réponse."),
     client_tool("bravo", "Lapinou secoue son hochet de joie : appelle-le quand OWNER_NAME donne une bonne réponse à un jeu, juste avant de le féliciter."),
     client_tool("get_time", "Donne la date et l'heure actuelles là où vit la personne (par défaut {tz}). À utiliser avant tout calcul d'heure."),
-    client_tool("set_timer", "Lance un minuteur.",
+    client_tool("set_timer", "Lance un minuteur : son décompte s'affiche en grand sur la montre (boutons start, pause, stop, reset) "
+                "et elle sonne à la fin, même sans Wi-Fi. Pour « crée / lance / fais / prépare / règle / mets un minuteur de "
+                "(x heures,) x minutes (et x secondes) », « set a timer for 5 minutes »... Convertis la durée en secondes. "
+                "Après l'appel, dis une phrase très courte : la montre affiche le minuteur.",
                 {"duration_seconds": {"type": "integer", "description": "Durée en secondes"},
                  "label": S("Courte étiquette facultative, ex. « pâtes »")}, ["duration_seconds"]),
+    client_tool("chrono", "Le chronomètre de la montre (ou le minuteur affiché) : l'affiche en grand, avec les boutons start, pause, "
+                "stop, reset, et peut appuyer sur l'un d'eux. Pour « active / lance / affiche un chrono / chronomètre », « start a "
+                "stopwatch », « mets le chrono en pause », « arrête le chrono », « remets le chrono à zéro », « affiche le minuteur »... "
+                "« lance / démarre un chrono », « start a stopwatch » : action lancer (repart de zéro) ; « reprends le chrono », « resume » : "
+                "action start ; « affiche / active / montre le chrono » : action afficher. Il tourne sur la montre, "
+                "même sans Wi-Fi. Après l'appel, dis une phrase très courte : la montre affiche le chrono.",
+                {"quoi": S("chrono (par défaut) ou minuteur", enum=["chrono", "minuteur"]),
+                 "action": S("afficher (par défaut), lancer (repart de zéro et démarre), start (démarre ou reprend après une "
+                             "pause), pause, stop (arrête, le temps reste affiché), reset (remet à zéro, ou à la durée de départ du minuteur)",
+                             enum=["afficher", "lancer", "start", "pause", "stop", "reset"])}),
     client_tool("set_alarm", "Programme un réveil à une heure donnée (prochaine occurrence de cette heure).",
                 {"time": S("Heure locale au format HH:MM, 24 h"), "label": S("Courte étiquette facultative")}, ["time"]),
     client_tool("list_timers", "Liste les minuteurs et réveils en cours."),

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Give Yeeti's agent the watch-mode tools (mode_montre, fuseau), copied from Lapinou's agent.
+"""Give Yeeti's agent the watch-mode tools (mode_montre, fuseau) and the timer / stopwatch ones (set_timer, chrono),
+copied from Lapinou's agent.
 Run agent_tools.py first (it defines them on Lapinou's agent), then this, inside the relay container:
     docker exec -i claude-avatar-relay python - < yeeti_watch_tools.py
 Reads ELEVENLABS_API_KEY, ELEVENLABS_AGENT_ID and ELEVENLABS_AGENT_ID_YEETI from the environment; never prints them.
@@ -10,7 +11,7 @@ import json, os, sys, time, urllib.request, urllib.error
 KEY = os.environ["ELEVENLABS_API_KEY"]
 LAP, YEETI = os.environ["ELEVENLABS_AGENT_ID"], os.environ["ELEVENLABS_AGENT_ID_YEETI"]
 API = "https://api.elevenlabs.io/v1/convai/agents/"
-NAMES = ("mode_montre", "fuseau")
+NAMES = ("mode_montre", "fuseau", "set_timer", "chrono")
 
 
 def call(method, aid, body=None):

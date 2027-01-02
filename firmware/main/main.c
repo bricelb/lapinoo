@@ -1494,12 +1494,16 @@ static bool films_due(void)
     return false;
 }
 
-static void watch_mode(bool have_sleep, bool rest)   // rest: battery, screen off after a minute (not his home)
+enum { FACE_NONE = 0, FACE_WATCH, FACE_TIMER };
+
+// the watch face; returns what comes next: the stopwatch / timer screen, or Lapinou (FACE_NONE)
+// rest: battery, screen off after a minute (not his home)
+static int watch_face(bool have_sleep, bool rest)
 {
     if (g_watch_style >= 0) { s_watch_style = g_watch_style; g_watch_style = -1; }
     if (!s_clock_src) s_clock_src = heap_caps_aligned_alloc(64, FB_W * LCD_H * 2, MALLOC_CAP_SPIRAM);
     if (!s_clock_bg) s_clock_bg = heap_caps_aligned_alloc(64, FB_W * LCD_H * 2, MALLOC_CAP_SPIRAM);
-    if (!s_clock_src || !s_clock_bg) { ESP_LOGE(TAG, "watch mode: no memory"); return; }
+    if (!s_clock_src || !s_clock_bg) { ESP_LOGE(TAG, "watch mode: no memory"); return FACE_NONE; }
     if (!rest) { s_watch_home = true; watch_save(); }
     ESP_LOGI(TAG, "watch mode (%s)", s_watch_style == CLOCK_HANDS ? "hands" : "digits");
     net_sleep();             // conversation closed; the Wi-Fi goes off after its grace (a message can still come)
@@ -1529,6 +1533,7 @@ static void watch_mode(bool have_sleep, bool rest)   // rest: battery, screen of
                 else { backlight(0); panel_power(false); ESP_LOGI(TAG, "battery: screen off"); }
             }
         }
+        if (g_tv_req >= 0) break;              // the stopwatch / timer screen (asked by voice, or the timer's end)
         if (ui_get_tap(&tap, 250)) {
             if (!lit) break;                                         // battery, screen off: a touch brings Lapinou
             if (s_on_batt) glance_until = esp_timer_get_time() + s_glance_s * 1000000LL;
@@ -1592,8 +1597,124 @@ static void watch_mode(bool have_sleep, bool rest)   // rest: battery, screen of
     s_clock_src = s_clock_bg = NULL;
     s_clock_src_kind = s_clock_bg_kind = -1;
     while (ui_get_tap(&tap, 0)) {}
+    if (g_tv_req >= 0 && !net_session_active()) { ESP_LOGI(TAG, "watch mode left for the stopwatch / timer"); return FACE_TIMER; }
     ESP_LOGI(TAG, "watch mode left (%s)", net_session_active() ? "button: talking" : g_ringing ? "alarm" :
              s_watch_hold > esp_timer_get_time() ? "a film" : "tap");
+    return FACE_NONE;
+}
+
+// ---------------------------------------------------------------- stopwatch and timer screen
+// Lapinoo still (darker), the time big in the middle, Start / Pause / Stop / Reset on the diagonals (clockface.c,
+// the counting in chrono.c: it runs on without Wi-Fi). A tap in the middle goes to the watch face, the top button
+// back to Lapinou (and he listens). Redrawn each second (the stopwatch: each tenth), the digits' band only. Like the watch face, the Wi-Fi
+// goes off after its grace; the timer's end brings this screen back from anywhere, ringing.
+static void tv_draw(int kind, int pressed, bool full)
+{
+    int64_t now = esp_timer_get_time();
+    timer_view_t v = {.kind = kind, .state = chrono_state(kind), .ms = chrono_ms(kind), .en = net_lang_en(),
+                      .pressed = pressed, .blink = (now / 500000) & 1};
+    timer_draw(s_fb, FB_W, LCD_W, s_clock_bg, &v);
+    if (!full) {
+        int y0, y1;
+        timer_band(LCD_W, &y0, &y1);
+        lcd_push(0, y0, LCD_W, y1);
+        return;
+    }
+#if defined(BOARD_06)
+    time_t t = time(NULL);
+    struct tm lt;
+    localtime_r(&t, &lt);
+    if (lt.tm_year > 124) clock_strip(s_fb, FB_W, LCD_W, BAR_Y, SCREEN_H, &lt, net_lang_en(), batt_pct(), pmu_chg() == 1);
+    else for (int y = BAR_Y; y < SCREEN_H; y++) memset(s_fb + y * FB_W, 0, LCD_W * 2);
+    lcd_push(0, 0, LCD_W, SCREEN_H);
+#else
+    lcd_push(0, 0, LCD_W, LCD_H);
+#endif
+}
+
+static int timer_screen(int kind, bool have_sleep)
+{
+    if (!s_clock_src) s_clock_src = heap_caps_aligned_alloc(64, FB_W * LCD_H * 2, MALLOC_CAP_SPIRAM);
+    if (!s_clock_bg) s_clock_bg = heap_caps_aligned_alloc(64, FB_W * LCD_H * 2, MALLOC_CAP_SPIRAM);
+    if (!s_clock_src || !s_clock_bg) { ESP_LOGE(TAG, "stopwatch: no memory"); return FACE_NONE; }
+    ESP_LOGI(TAG, "%s screen", kind == TV_TIMER ? "timer" : "stopwatch");
+    net_sleep();
+    g_wake_req = false;
+    g_tv_kind = kind;
+    g_tv_on = true;
+    g_watch = true;          // for the top button, the relay and the Wi-Fi, it is a watch face
+    audio_aec_pause(true);
+    s_cur_cat = -2;
+    if (s_cats != &s_flash_cats) { use_pack(&s_flash_pack); s_cats = &s_flash_cats; s_key = s_cats->key; }
+    play(&s_loops[s_key], false);   // his office pose, still
+    for (int y = 0; y < LCD_H; y++) memcpy(s_clock_src + y * FB_W, s_fb + y * FB_W, LCD_W * 2);
+#if defined(BOARD_06)
+    timer_make_bg(s_clock_bg, s_clock_src, FB_W, LCD_W, 50);
+#else
+    timer_make_bg(s_clock_bg, s_clock_src, FB_W, LCD_W, 60);
+#endif
+    s_clock_src_kind = s_clock_bg_kind = -1;   // (the watch face makes its own pictures again)
+    ui_tap_t tap;
+    while (ui_get_tap(&tap, 0)) {}
+    int next = FACE_NONE, last_state = -1, pressed = TB_NONE, last_pressed = TB_NONE;
+    int64_t last_sec = -1, pressed_until = 0, idle_since = esp_timer_get_time();
+    bool last_blink = false, lit = false;
+    for (;;) {
+        esp_task_wdt_reset();
+        power_check();
+        if (g_wake_req) break;   // the top button: back to Lapinou, and he listens
+        if (g_tv_req >= 0) {     // asked again (by voice, or the timer's end): maybe the other one
+            int k = g_tv_req;
+            g_tv_req = -1;
+            if (k != kind) { kind = k; g_tv_kind = k; ESP_LOGI(TAG, "%s screen", kind == TV_TIMER ? "timer" : "stopwatch"); }
+            last_state = -1;
+        }
+        int64_t now = esp_timer_get_time();
+        if (ui_get_tap(&tap, 20)) {
+            now = esp_timer_get_time();
+            idle_since = now;
+            if (g_ringing) g_ring_ack = true;   // any touch stops the bell
+            int b = tap.y < LCD_H ? timer_hit(LCD_W, tap.x, tap.y) : TB_NONE;
+            if (b == TB_MIDDLE) { next = FACE_WATCH; break; }
+            if (b >= 0 && b < TB_N) {
+                chrono_press(kind, b);
+                ESP_LOGI(TAG, "%s: button %d", kind == TV_TIMER ? "timer" : "stopwatch", b);
+                pressed = b;
+                pressed_until = now + 180000;
+            }
+        }
+        if (pressed != TB_NONE && now > pressed_until) pressed = TB_NONE;
+        int st = chrono_state(kind);
+        int64_t ms = chrono_ms(kind), sec = kind == TV_TIMER ? (ms + 999) / 1000 : ms / 100;   // the stopwatch shows tenths
+        bool blink = st == TV_DONE && g_ringing && ((now / 500000) & 1);
+        if (st == TV_RUN || g_ringing) idle_since = now;
+        bool full = st != last_state || pressed != last_pressed;
+        if (full || sec != last_sec || blink != last_blink) {
+            tv_draw(kind, pressed, full);
+            last_state = st; last_pressed = pressed; last_sec = sec; last_blink = blink;
+            if (!lit) {   // backlight only once the screen is drawn: a bit brighter than the watch face, it is read
+                int v = bright_now() * 60 / 100;
+                backlight(v < 20 ? 20 : v);
+                lit = true;
+            }
+        }
+        // left alone, stopped or paused, for 3 minutes: the watch face (the battery)
+        if (now - idle_since > 180000000LL) { ESP_LOGI(TAG, "stopwatch / timer idle: watch face"); next = FACE_WATCH; break; }
+    }
+    g_tv_on = false;
+    g_watch = false;
+    audio_aec_pause(false);
+    heap_caps_free(s_clock_src); heap_caps_free(s_clock_bg);
+    s_clock_src = s_clock_bg = NULL;
+    s_clock_src_kind = s_clock_bg_kind = -1;
+    while (ui_get_tap(&tap, 0)) {}
+    if (next == FACE_NONE) ESP_LOGI(TAG, "stopwatch / timer left (%s)", net_session_active() ? "button: talking" : "tap");
+    return next;
+}
+
+// back to Lapinou from the watch face or the stopwatch / timer screen
+static void faces_leave(void)
+{
     backlight(bright_now());
     s_cur_cat = -2;
     if (s_cats != &s_flash_cats) { use_pack(&s_flash_pack); s_cats = &s_flash_cats; s_key = s_cats->key; }
@@ -1602,6 +1723,21 @@ static void watch_mode(bool have_sleep, bool rest)   // rest: battery, screen of
     g_wake_req = false;
     net_wake();                     // Wi-Fi back (a conversation opens with it when the button was pressed)
 }
+
+// the watch face and the stopwatch / timer screen, one after the other (no recursion), then back to Lapinou
+static void faces(int face, int kind, bool have_sleep, bool rest)
+{
+    while (face != FACE_NONE) {
+        if (face == FACE_WATCH) face = watch_face(have_sleep, rest);
+        else {
+            if (g_tv_req >= 0) { kind = g_tv_req; g_tv_req = -1; }
+            face = timer_screen(kind, have_sleep);
+        }
+    }
+    faces_leave();
+}
+
+static void watch_mode(bool have_sleep, bool rest) { faces(FACE_WATCH, 0, have_sleep, rest); }
 
 static void open_sd_pack(const char *path, const char *what, pack_t *pk, cats_t *c, const char *const names[NCAT][2])
 {
@@ -1772,6 +1908,20 @@ void app_main(void)
             if (go) {
                 g_watch_req = false;
                 watch_mode(have_sleep, false);
+                continue;
+            }
+            // the stopwatch / timer screen: asked by voice (once his sentence has been spoken), or at once when
+            // the timer ends (it rings)
+            static int64_t tv_asked;
+            if (g_tv_req < 0) tv_asked = 0;
+            else if (!tv_asked) tv_asked = now;
+            if (g_tv_req >= 0 && !g_sleep && !g_sleep_req &&
+                (g_ringing || ((audio_answer_played() || now - tv_asked > 6000000) && now - quiet > 1200000))) {
+                int k = g_tv_req;
+                g_tv_req = -1;
+                tv_asked = 0;
+                g_game = g_story = false;
+                faces(FACE_TIMER, k, have_sleep, false);
                 continue;
             }
         }

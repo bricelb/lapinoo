@@ -36,11 +36,12 @@ int batt_mv(void), batt_pct(void), batt_ma(void);   // main.c (BQ27220 gauge)
 #include "audio.h"
 #include "adpcm.h"
 #include "net.h"
+#include "clockface.h"
 #include "board.h"
 #if defined(BOARD_06)
-#define FW_HELLO "4.1-06"
+#define FW_HELLO "4.2-06"
 #else
-#define FW_HELLO "4.1"
+#define FW_HELLO "4.2"
 #endif
 #include "tools.h"
 
@@ -1406,6 +1407,14 @@ static void console_task(void *arg)
         } else if (n == 4 && !strncmp(line, "batt", 4)) {   // the battery gauge's raw registers
             extern void batt_dump(void);
             batt_dump();
+        } else if (n == 6 && !strncmp(line, "chrono", 6)) {   // test: the stopwatch screen
+            g_tv_req = TV_CHRONO;
+            ESP_LOGI(TAG, "usb: stopwatch");
+        } else if (n > 9 && !strncmp(line, "minuteur ", 9)) {   // test: "minuteur 10" = a 10 s timer, shown
+            line[n] = 0;
+            int sec = atoi(line + 9);
+            if (sec > 0) { chrono_timer_set(sec * 1000LL, "", true); g_tv_req = TV_TIMER; }
+            ESP_LOGI(TAG, "usb: timer %d s", sec);
         } else if (n >= 6 && !strncmp(line, "montre", 6)) {   // test: the watch face ("montre aiguilles", "montre chiffres")
             if (strstr(line, "aig")) g_watch_style = 1;
             else if (strstr(line, "chif")) g_watch_style = 0;
