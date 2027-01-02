@@ -101,6 +101,9 @@ l'un à l'autre, `style` aussi ; le choix est gardé en NVS.
 | `lapinoo/snd/<boucle>.pcm` | son joué avec la boucle de même nom (PCM16 mono 16 kHz) |
 | `lapinoo/photos/pNN.jpg` | tableaux du chevalet (JPEG 360 px) |
 | `lapinoo/contes/cNN.mjp` + `cNN.pcm` | petites histoires sonorisées (`../tools/encode_story.py`) : 2 par jour au hasard (9 h-15 h, 15 h-21 h), et 1 fois sur 10 en touchant le tableau |
+| `lapinoo/msg/messages.txt` + `yNN`, `bNN`, `fNN`, `mNN` (`.mjp` + `.pcm`) | films hors histoires, une ligne `code nom durée` chacun. `y`/`b` : messages vidéo de Yeeti et de Bobaar, deux jours sur trois entre 10 h et 19 h 30, chacun une fois avant de revenir ; Lapinou le commente puis y répond (le relais ouvre la conversation). `f` : jours spéciaux, le nom dit lequel (`anniv`ersaire de la personne, d'après la mémoire du relais, `valentin`, `paques`, `halloween`, `nicolas`, `noel`), une fois ce jour-là entre 9 h et 21 h 30. `m` : météo (`pluie`, `neige`, `soleil`, `orage`) selon le temps du moment envoyé par le relais : le matin, quand il change (3 h au moins) et après qu'il a donné la météo |
+| `lapinoo/msg/tel.mjp` | Lapinou filme sa réponse sur son smartphone (outil `telephone`) : boucle muette sous sa voix |
+| `lapinoo/snd/notif.pcm` | petit carillon à l'arrivée d'un message |
 
 `../tools/sd_upload.py PORT fichier [nom]` copie un fichier sur la carte par l'USB, sans la retirer
 (`--dir snd *.pcm` pour les sons). Sans carte, la montre fonctionne avec le seul pack en flash.

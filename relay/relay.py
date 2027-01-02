@@ -19,6 +19,9 @@ Watch <-> relay protocol (WebSocket /ws):
                    {"type":"ready","conversation_id":...} / {"type":"error","message":...}
                    {"type":"tool","id":...,"name":...,"params":{...}}  # ElevenLabs client tool, run by the watch
                    {"type":"end"}                         # session over (e.g. end_call): do not reconnect
+                   {"type":"weather","sky":"pluie"|"neige"|"soleil"|"orage"|"nuages"|"nuit"} / {"type":"days","birthday":"MM-DD"}
+                                                          # to a watch whose hello has "msg":1 (its films, see message_prompt)
+    watch -> relay {"type":"open","msg":"y03 yeeti-serre"}  # a video message was shown: Lapinou comments on it and answers
     watch -> relay {"type":"tool_result","id":...,"result":...,"is_error":false}
 Client tools web_search and get_news are answered by the relay itself (Tavily, then Brave, then Exa).
 Client tools (set_volume, go_to_sleep, get_time, set_timer, set_alarm, list_timers, cancel_timers) are
