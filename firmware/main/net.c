@@ -38,9 +38,9 @@ int batt_mv(void), batt_pct(void), batt_ma(void);   // main.c (BQ27220 gauge)
 #include "net.h"
 #include "board.h"
 #if defined(BOARD_06)
-#define FW_HELLO "4.0-06"
+#define FW_HELLO "4.1-06"
 #else
-#define FW_HELLO "4.0"
+#define FW_HELLO "4.1"
 #endif
 #include "tools.h"
 
@@ -76,6 +76,22 @@ static volatile bool s_wifi_off;   // stopped on purpose while asleep
 #define WIFI_GRACE_S 180
 static volatile bool s_ws_started, s_asleep, s_open_pending;
 static volatile int64_t s_asleep_at;
+
+// Battery mode (06 on battery, see net_set_battery): Wi-Fi is off unless the user just did something (the top
+// button, a tap, waking him up). It goes off again BATT_WIFI_S after the last use: the end of a conversation,
+// the last tap, the last word from the relay. Nothing else turns it on: the relay cannot reach the watch then.
+#define BATT_WIFI_S 60
+#if defined(BOARD_06)
+#define GRACE_OFF s_batt   // the 06 on USB keeps its Wi-Fi, asleep or on the watch face (Brice's rule)
+#else
+#define GRACE_OFF true
+#endif
+static volatile bool s_batt;           // on battery (the 06's power chip says no USB)
+static volatile int64_t s_user_t;      // last user action that wants the network
+static int64_t s_wifi_on_t;            // when Wi-Fi was last turned on (the reconnection delay in the logs)
+volatile int g_power_force = -1;
+volatile int g_flick_req = -1, g_glance_req = -1;   // USB console "reglage": applied by the display loop       // USB console "power": 1 battery, 0 USB, -1 as the power chip says
+static void wifi_on(const char *why);
 #define LISTEN_MAX 2000             // 40 s of loudness values, one per 20 ms
 static uint16_t *s_listen;          // what the microphone heard, for the relay's proximity test
 static volatile int s_listen_n, s_listen_max;
@@ -400,6 +416,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
                 setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0) nd++;
         }
         ESP_LOGI(TAG, "relay connected (TCP_NODELAY on %d socket%s)", nd, nd == 1 ? "" : "s");
+        if (s_wifi_on_t) { ESP_LOGI(TAG, "relay reached %lld ms after Wi-Fi was turned on", (esp_timer_get_time() - s_wifi_on_t) / 1000); s_wifi_on_t = 0; }
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
         char hello[220];
@@ -528,9 +545,32 @@ static int known_in_range(void)
     return s_nvis;
 }
 
+// battery: Wi-Fi comes back often for short uses. The access point of the last join is tried first, straight
+// on its channel, without the 2.5 s scan (and the 2.5 s of the join's own scan of every channel); if that
+// fails once, the usual scan and join follow.
+static int s_last_net = -1;
+static uint8_t s_last_bssid[6], s_last_ch;
+static volatile bool s_fast;
+
 // scan, then join the strongest known network in range, or open the setup network
 static void wifi_begin_task(void *arg)
 {
+    if (arg && s_last_net >= 0 && !s_wifi_off && !s_portal) {
+        wifi_config_t sta = {0};
+        strlcpy((char *)sta.sta.ssid, s_ssid[s_last_net], sizeof(sta.sta.ssid));
+        if (s_pass[s_last_net]) strlcpy((char *)sta.sta.password, s_pass[s_last_net], sizeof(sta.sta.password));
+        sta.sta.threshold.authmode = s_pass[s_last_net] && *s_pass[s_last_net] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+        memcpy(sta.sta.bssid, s_last_bssid, 6);
+        sta.sta.bssid_set = 1;
+        sta.sta.channel = s_last_ch;
+        sta.sta.scan_method = WIFI_FAST_SCAN;
+        esp_wifi_set_config(WIFI_IF_STA, &sta);
+        s_fast = true;
+        s_fail = s_fail_run = 0; s_joined = false;
+        ESP_LOGI(TAG, "wifi: quick join of %s (channel %d, the last access point)", s_ssid[s_last_net], s_last_ch);
+        esp_wifi_connect();
+        vTaskDelete(NULL);
+    }
     wifi_scan();
     if (!s_wifi_off && !s_portal) {
         if (!known_in_range()) {
@@ -546,11 +586,13 @@ static void wifi_begin_task(void *arg)
 }
 
 static void wifi_begin(void) { xTaskCreatePinnedToCore(wifi_begin_task, "wifijoin", 4096, NULL, 4, NULL, 0); }
+static void wifi_begin_quick(void) { xTaskCreatePinnedToCore(wifi_begin_task, "wifijoin", 4096, (void *)1, 4, NULL, 0); }
 
 static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         if (s_wifi_off || s_portal) return;   // stopped on purpose (asleep), or showing the setup network
+        if (s_fast) { s_fast = false; s_last_net = -1; ESP_LOGW(TAG, "wifi: quick join failed, scanning"); wifi_begin(); return; }
         ESP_LOGW(TAG, "wifi disconnected, retrying");
         // never joined since this start: the password is probably wrong, or the network is gone
         if (!s_joined && ++s_fail_run >= 4 * s_nvis + 4) { ESP_LOGW(TAG, "wifi: cannot join"); portal_start(); return; }
@@ -560,8 +602,17 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = data;
         s_fail = s_fail_run = 0; s_joined = true;
+        s_fast = false;
+        {   // remembered for the next quick join
+            wifi_ap_record_t ap = {0};
+            if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+                for (int i = 0; i < s_nnets; i++) if (!strcmp((char *)ap.ssid, s_ssid[i])) { s_last_net = i; break; }
+                memcpy(s_last_bssid, ap.bssid, 6); s_last_ch = ap.primary;
+            }
+        }
         ESP_LOGI(TAG, "wifi up, ip " IPSTR " | internal free %u KB, largest block %u KB", IP2STR(&e->ip_info.ip),
                  (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024), (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
+        if (s_wifi_on_t) ESP_LOGI(TAG, "wifi joined %lld ms after it was turned on", (esp_timer_get_time() - s_wifi_on_t) / 1000);
         if (s_ws && !s_ws_started) { s_ws_started = true; esp_websocket_client_start(s_ws); }   // the presence link
     }
 }
@@ -934,6 +985,9 @@ static void session_open(void)
         esp_websocket_client_send_text(s_ws, "{\"type\":\"open\"}", 15, pdMS_TO_TICKS(1000));
     else s_open_pending = true;   // sent on "relay connected"
     s_open_msg[0] = 0;
+    s_user_t = esp_timer_get_time();
+    if (s_wifi_off) wifi_on("conversation");   // battery: the network comes with the button
+    else if (s_batt) esp_wifi_set_ps(WIFI_PS_NONE);   // (the minute after a conversation saves power: see session_task)
 }
 
 static void session_close(const char *why)
@@ -958,8 +1012,9 @@ static void session_close(const char *why)
 }
 
 // ---------------------------------------------------------------- sleep: Wi-Fi off, back on when woken
-static void wifi_off(void)
+static void wifi_off(const char *why)
 {
+    if (s_wifi_off) return;
     s_wifi_off = true;
     s_ws_up = false;
     if (s_ws_started) { s_ws_started = false; esp_websocket_client_stop(s_ws); }
@@ -967,7 +1022,7 @@ static void wifi_off(void)
     esp_wifi_disconnect();
     esp_wifi_stop();
     g_link_state = LINK_OFFLINE;
-    ESP_LOGI(TAG, "wifi off (asleep)");
+    ESP_LOGI(TAG, "wifi off (%s)", why);
 }
 
 void net_sleep(void)
@@ -978,10 +1033,10 @@ void net_sleep(void)
     // Wi-Fi stays on WIFI_GRACE_S (a message from the other character can still wake Lapinou), then goes off
     if (s_ws_up && esp_websocket_client_is_connected(s_ws) && !s_portal)
         esp_websocket_client_send_text(s_ws, "{\"type\":\"asleep\"}", 17, pdMS_TO_TICKS(500));
-    else wifi_off();
+    else if (GRACE_OFF) wifi_off("asleep");
 }
 
-void net_power_off(void) { session_close("power off"); wifi_off(); }
+void net_power_off(void) { session_close("power off"); wifi_off("power off"); }
 
 void net_wake(void)
 {
@@ -989,16 +1044,45 @@ void net_wake(void)
     s_asleep = false;
     if (!s_wifi_off && s_ws_up && esp_websocket_client_is_connected(s_ws))
         esp_websocket_client_send_text(s_ws, "{\"type\":\"awake\"}", 16, pdMS_TO_TICKS(500));
-    if (s_wifi_off) {
-        s_wifi_off = false;
-        esp_wifi_start();
-        esp_wifi_set_ps(WIFI_PS_NONE);
-        esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
-        wifi_begin();   // fresh join: the strongest known network in range, or the setup network
-        ESP_LOGI(TAG, "wifi on (awake)");
-    }
+    s_user_t = esp_timer_get_time();
+    if (s_wifi_off) wifi_on("awake");
     // back to idle: no greeting, a conversation starts with the top button as usual
 }
+
+static void wifi_on(const char *why)
+{
+    if (!s_wifi_off) return;
+    s_wifi_off = false;
+    s_wifi_on_t = esp_timer_get_time();
+    esp_wifi_start();
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
+    if (s_batt) wifi_begin_quick();   // battery: the last access point first
+    else wifi_begin();   // fresh join: the strongest known network in range, or the setup network
+    ESP_LOGI(TAG, "wifi on (%s)", why);
+}
+
+
+void net_set_battery(bool on)
+{
+    if (on == s_batt) return;
+    s_batt = on;
+    s_user_t = esp_timer_get_time();   // the minute starts now
+    ESP_LOGI(TAG, "power: %s", on ? "battery: Wi-Fi only when used, off after a minute" : "USB: Wi-Fi always on while awake");
+    if (!on && s_wifi_off) wifi_on("USB power");
+}
+bool net_battery(void) { return s_batt; }
+bool net_wifi_on(void) { return !s_wifi_off; }
+
+// the user did something (a tap): on battery, Wi-Fi comes on now, so a conversation can start without waiting
+void net_user(void)
+{
+    s_user_t = esp_timer_get_time();
+    if (s_batt && s_wifi_off && !g_sleep && !s_asleep) wifi_on("touched");
+}
+
+// a conversation opened while Wi-Fi was off, still joining (he shows he is getting ready)
+bool net_connecting(void) { return s_session && !net_online() && s_wifi_on_t && esp_timer_get_time() - s_wifi_on_t < 20000000LL; }
 
 bool net_session_active(void) { return s_session; }
 bool net_online(void) { return s_ws_up && !s_wifi_off; }
@@ -1015,6 +1099,11 @@ bool net_duo_busy(void) { return s_rx_t && esp_timer_get_time() - s_rx_t < 12000
 int64_t net_last_activity(void) { return s_last_activity; }
 void net_ring(void)
 {
+    if (s_batt && !g_ring_ack) {   // battery: nobody stopped it, no network just to announce it
+        g_ring_pending = false;
+        ESP_LOGI(TAG, "battery: the alarm was not stopped by hand, no spoken announcement");
+        return;
+    }
     // conversation already up: announce now; otherwise open one (the text goes out on "ready")
     if (s_session && s_ws_up && esp_websocket_client_is_connected(s_ws)) send_ring_text();
     else s_open_req = true;
@@ -1129,7 +1218,23 @@ static void session_task(void *arg)
             }
         }
         // asleep or on the watch face (net_sleep): Wi-Fi off once the grace is over
-        if ((g_sleep || g_watch) && s_asleep && !s_wifi_off && esp_timer_get_time() - s_asleep_at > WIFI_GRACE_S * 1000000LL) wifi_off();
+        if ((g_sleep || g_watch) && s_asleep && !s_wifi_off && esp_timer_get_time() - s_asleep_at > (s_batt ? BATT_WIFI_S : WIFI_GRACE_S) * 1000000LL && GRACE_OFF) wifi_off("asleep");
+        if (s_batt && !s_wifi_off && !s_session && !g_ringing && !s_listen_on && audio_play_buffered_ms() == 0 && !audio_speech_held()) {
+            // battery: a minute after the last use, Wi-Fi off (the setup network too, unless a phone is on it)
+            int64_t now = esp_timer_get_time(), last = s_user_t;
+            if (s_last_activity > last) last = s_last_activity;
+            if (s_rx_t > last) last = s_rx_t;
+            wifi_sta_list_t l = {0};
+            bool phone_on_setup = s_portal && esp_wifi_ap_get_sta_list(&l) == ESP_OK && l.num > 0;
+            static bool dozing;   // modem sleep meanwhile: an answer in the next conversation switches it off
+            if (!dozing && s_ws_up && now - last > 5000000) { dozing = true; esp_wifi_set_ps(WIFI_PS_MIN_MODEM); }
+            if (now - last < 5000000) dozing = false;
+            if (!phone_on_setup && now - last > BATT_WIFI_S * 1000000LL) { dozing = false; wifi_off("battery, a minute without use"); }
+        }
+        // a conversation on battery: audio at full speed (modem sleep is for the minute after)
+        if (s_batt && s_session && !s_wifi_off) { static int64_t t; if (esp_timer_get_time() - t > 2000000) { t = esp_timer_get_time(); esp_wifi_set_ps(WIFI_PS_NONE); } }
+        // battery, nobody talking: the microphone is not processed (the AEC is the heaviest task at rest)
+        audio_aec_idle(s_batt && !s_session && !s_listen_on);
         if (g_sleep || (g_watch && s_asleep)) continue;   // Wi-Fi is off (or about to be): no roaming, no stats, no conversation
         if (audio_play_buffered_ms() > 0) s_last_activity = esp_timer_get_time();   // silence counts from the end of playback
         {   // roaming, only between conversations
@@ -1144,7 +1249,7 @@ static void session_task(void *arg)
             bool weak = esp_wifi_sta_get_ap_info(&ap) == ESP_OK && ap.rssi < -78;
             bool busy = now - s_rx_t < 120000000LL;   // a duo scene: its next line may come any moment
             if (!s_session && !g_ringing && !busy && audio_play_buffered_ms() == 0 && (moved || (first && now > 20000000) || now - last_roam > (weak ? 60000000 : 300000000))) {
-                if (moved || weak || first) roam_check(moved ? "moved" : weak ? "weak signal" : "after boot");   // after boot: one scan may have picked a passing peak
+                if ((moved || weak || first) && !s_wifi_off) roam_check(moved ? "moved" : weak ? "weak signal" : "after boot");   // after boot: one scan may have picked a passing peak
                 last_roam = now;
                 first = false;
             }
@@ -1288,6 +1393,16 @@ static void console_task(void *arg)
             line[n] = 0;
             int x, y;
             if (sscanf(line + 4, "%d %d", &x, &y) == 2) ui_fake_tap(x, y);
+        } else if (n >= 5 && !strncmp(line, "power", 5)) {   // test: "power batt", "power usb", "power auto"
+            g_power_force = strstr(line, "bat") ? 1 : strstr(line, "usb") ? 0 : -1;
+            ESP_LOGI(TAG, "usb: power %s", g_power_force == 1 ? "forced to battery" : g_power_force == 0 ? "forced to USB" : "from the power chip");
+        } else if (n > 8 && !strncmp(line, "reglage ", 8)) {   // "reglage flick 4500", "reglage glance 5"
+            int v = atoi(strchr(line + 8, ' ') ? strchr(line + 8, ' ') + 1 : "0");
+            if (!strncmp(line + 8, "flick", 5)) g_flick_req = v;
+            else if (!strncmp(line + 8, "glance", 6)) g_glance_req = v;
+        } else if (n == 5 && !strncmp(line, "conso", 5)) {   // the battery log (one line a minute)
+            extern void conso_dump(void);
+            conso_dump();
         } else if (n == 4 && !strncmp(line, "batt", 4)) {   // the battery gauge's raw registers
             extern void batt_dump(void);
             batt_dump();
@@ -1356,6 +1471,7 @@ void net_start(void)
     esp_wifi_set_ps(WIFI_PS_NONE);   // low latency audio
     ESP_ERROR_CHECK(esp_wifi_start());
     esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);   // 20 MHz: sturdier than 40 MHz on a crowded 2.4 GHz band
+    s_user_t = s_wifi_on_t = esp_timer_get_time();   // (switching on counts as a use: a minute on battery)
     wifi_begin();
 
     size_t hl = 64 + strlen(token) + (cf_id ? strlen(cf_id) : 0) + (cf_secret ? strlen(cf_secret) : 0);

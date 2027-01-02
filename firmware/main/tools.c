@@ -320,8 +320,12 @@ static void sched_task(void *arg)
 int tools_alarm_count(void) { return s_nal; }
 
 // the relay's clock: its time (when ours is off by more than 2 s) and the user's time zone, kept for the next start
+volatile bool g_clock_net;   // the time came from the network since the start (the 06 copies it to its clock chip)
+static void sntp_done(struct timeval *tv) { g_clock_net = true; }
+
 void tools_set_clock(int64_t epoch, const char *tz, const char *zone)
 {
+    if (epoch > 1700000000) g_clock_net = true;
     if (epoch > 1700000000 && llabs(epoch - (int64_t)time(NULL)) > 2) {
         struct timeval tv = {.tv_sec = (time_t)epoch};
         settimeofday(&tv, NULL);
@@ -358,6 +362,7 @@ void tools_init(void)
     }
     esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
     esp_sntp_setservername(0, "pool.ntp.org");
+    esp_sntp_set_time_sync_notification_cb(sntp_done);
     esp_sntp_init();
     xTaskCreatePinnedToCore(sched_task, "sched", 4096, NULL, 3, NULL, 0);
     ESP_LOGI(TAG, "%d timer(s)/alarm(s) restored", s_nal);

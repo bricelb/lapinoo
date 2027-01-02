@@ -11,6 +11,13 @@ void net_sleep(void);           // close the conversation and turn Wi-Fi off
 void net_power_off(void);      // close everything now (deep sleep follows)
 void net_wake(void);            // Wi-Fi back on (strongest access point), open a conversation (the relay greets)
 bool net_session_active(void);
+void net_set_battery(bool on);  // 06 on battery: Wi-Fi only when used, off a minute after (see net.c)
+bool net_battery(void);
+bool net_wifi_on(void);
+void net_user(void);            // a tap: on battery, Wi-Fi on now (a conversation may follow)
+bool net_connecting(void);      // a conversation waits for Wi-Fi, just turned on
+extern volatile int g_power_force;
+extern volatile int g_flick_req, g_glance_req;   // USB console "reglage flick N" / "reglage glance S"   // USB console "power": 1 battery, 0 USB, -1 the power chip
 bool net_online(void);          // linked to the relay now
 void net_end_session(const char *why);   // end the conversation now (his message is sent)
 bool net_open_message(const char *code, const char *name);   // a conversation about a video message just seen (false: offline)

@@ -92,6 +92,27 @@ the other, `style` too; the choice is kept in NVS.
 - On the 06, the date and the battery replace the buttons under the picture.
 - USB console: `montre`, `montre aiguilles`, `montre chiffres`.
 
+### Power on the 06: USB and battery
+
+The AXP2101 power chip says whether USB is plugged in (register 0x00, bit 5, "VBUS good").
+
+- **On USB**: Wi-Fi always on, also on the watch face and asleep (messages and films arrive as usual). The screen
+  has the chosen brightness; after 3 minutes without a touch, the button, speech or a film it goes to half, and back
+  on the next one. The watch face uses the same brightness and shifts by a few pixels every minute.
+- **On battery**, three states:
+  - at rest (a minute after the last touch, button press, speech or film; the wrist moving does not count): screen
+    off (panel asleep), Wi-Fi off, microphone not processed;
+  - a flick of the wrist: the time at 25 % for 5 seconds, without Wi-Fi;
+  - a touch or the top button: Lapinou at full brightness and Wi-Fi, off again a minute after the last use.
+  While the Wi-Fi is off nothing reaches the watch: stories, films and video messages wait for the next touch; he
+  does not write first; an alarm still rings, and it is announced aloud only if it was stopped by hand.
+  Wi-Fi comes back on the last access point, straight on its channel (about 3.5 s to the relay instead of 18 s
+  with a scan).
+- The clock chip (PCF85063A, 0x51) keeps the time across restarts; it is set from the network time.
+- USB console: `power batt` / `power usb` / `power auto` (test the battery mode while plugged in), `reglage flick N`
+  (how brisk the flick must be: 4500 by default, higher = firmer), `reglage glance S` (seconds the time stays on),
+  `conso` (one line a minute: gauge %, voltage, state; and the % per hour used in each state on battery).
+
 ## microSD card (FAT32, 8.3 names)
 
 | File | Role |

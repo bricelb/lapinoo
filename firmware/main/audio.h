@@ -4,6 +4,7 @@
 typedef void (*audio_frame_cb_t)(const int16_t *pcm, int samples);   // 20 ms clean mono 16 kHz
 void audio_start(void);
 void audio_set_frame_cb(audio_frame_cb_t cb);
+void audio_aec_idle(bool p);    // true: not processed either (battery, no conversation)
 void audio_aec_pause(bool p);   // true: the microphone is not processed (a story plays)
 int audio_play_write(const void *pcm, int bytes);   // mono PCM16 16 kHz
 int audio_speech_write(const void *pcm, int bytes);   // relay speech: held until the answer is complete

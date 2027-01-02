@@ -37,6 +37,7 @@
 #include "ui.h"
 #include "tools.h"
 #include <time.h>
+#include <sys/time.h>
 #include <sys/stat.h>
 #include "esp_sleep.h"
 #include "esp_task_wdt.h"
@@ -155,7 +156,7 @@ static bool on_usb(void)
     int64_t now = esp_timer_get_time();
     if (t && now - t < 2000000) return usb;
     t = now;
-    bool u = pmu_vbus();
+    bool u = g_power_force >= 0 ? !g_power_force : pmu_vbus();   // (USB console "power": a battery test while plugged in)
     if (u != usb || now < 3000000) ESP_LOGI("bench", "power: %s", u ? "USB-C (no auto-sleep)" : "battery (sleep after 3 min)");
     usb = u;
     return usb;
@@ -254,6 +255,16 @@ static bool IRAM_ATTR on_trans_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_
 }
 
 static uint8_t s_bright = 0xFF;   // user brightness (agent tool), kept in NVS
+// battery mode (06 unplugged, see power_check): in use the screen has his brightness; at rest it is off, and a
+// flick of the wrist shows the watch face at GLANCE_BRIGHT for a few seconds
+#define GLANCE_BRIGHT (255 * 25 / 100)
+#define GLANCE_S_DEFAULT 5          // how long a glance shows the time (USB console "reglage glance S")
+#define USB_DIM_S 180
+#define BATT_REST_S 60              // on battery: screen off a minute after the last use (like the Wi-Fi)               // on USB: half brightness after 3 min without use
+static bool s_on_batt, s_usb_dim;
+static int s_glance_s = GLANCE_S_DEFAULT;
+static int64_t s_film_use_t;        // the last film (a message arriving counts as use: full brightness again)
+static uint8_t bright_now(void) { return s_usb_dim ? s_bright / 2 : s_bright; }
 static void lcd_wait_idle(void);
 #if defined(BOARD_06)
 // CO5300 AMOLED: no backlight, the panel's own brightness register (0x51)
@@ -262,6 +273,28 @@ static void backlight(uint8_t v)   // 0..255
     xSemaphoreTakeRecursive(s_lcd_lock, portMAX_DELAY);
     lcd_wait_idle();
     esp_lcd_panel_io_tx_param(s_io, (0x02 << 24) | (0x51 << 8), &v, 1);
+    xSemaphoreGiveRecursive(s_lcd_lock);
+}
+// the panel asleep (battery, at rest): display off then sleep in, its own power supply stops; back with
+// sleep out (120 ms before it shows) then display on
+static bool s_panel_off;
+static void panel_power(bool on)
+{
+    if (on != s_panel_off) return;
+    xSemaphoreTakeRecursive(s_lcd_lock, portMAX_DELAY);
+    lcd_wait_idle();
+    if (on) {
+        esp_lcd_panel_io_tx_param(s_io, (0x02 << 24) | (0x11 << 8), NULL, 0);
+        vTaskDelay(pdMS_TO_TICKS(120));
+        esp_lcd_panel_io_tx_param(s_io, (0x02 << 24) | (0x29 << 8), NULL, 0);
+    } else {
+        uint8_t z = 0;
+        esp_lcd_panel_io_tx_param(s_io, (0x02 << 24) | (0x51 << 8), &z, 1);
+        esp_lcd_panel_io_tx_param(s_io, (0x02 << 24) | (0x28 << 8), NULL, 0);
+        vTaskDelay(pdMS_TO_TICKS(20));
+        esp_lcd_panel_io_tx_param(s_io, (0x02 << 24) | (0x10 << 8), NULL, 0);
+    }
+    s_panel_off = !on;
     xSemaphoreGiveRecursive(s_lcd_lock);
 }
 
@@ -324,6 +357,7 @@ static void lcd_init(void)
     }
 }
 #else
+static void panel_power(bool on) { (void)on; }
 static void backlight(uint8_t v)   // 0..255
 {
     ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, v * 1023 / 255);
@@ -707,6 +741,7 @@ static int wanted_cat(void)
         if (end && now - end < 6000000) return CAT_THINK;   // sent: the reaction is on its way
         return CAT_IDLE;
     }
+    if (net_connecting()) return CAT_THINK;   // battery: the Wi-Fi is coming back for this conversation
     switch (g_link_state) {
     case LINK_LISTENING: return CAT_LISTEN;
     case LINK_THINKING:  return CAT_THINK;
@@ -1031,6 +1066,8 @@ static bool play_msg_file(const char *file)   // any film of msg/ by its file na
 {
     char base[48];
     msg_path(file, base, sizeof(base));
+    s_film_use_t = esp_timer_get_time();
+    if (s_usb_dim) { s_usb_dim = false; backlight(bright_now()); }
     story_io_t io = {.fb = s_fb, .stride = FB_W, .size = LCD_W, .push = lcd_push, .stop = story_stop};
     s_story_tapped = false;
     bool ok = film_play(&io, base, 0);
@@ -1183,6 +1220,136 @@ static void power_off(void)
     esp_deep_sleep_start();
 }
 
+// ---------------------------------------------------------------- battery mode (06)
+#if defined(BOARD_06)
+// The clock chip (PCF85063A, 0x51 on the shared I2C bus) keeps the time while the watch restarts, so the watch
+// face and the alarms need no Wi-Fi after a restart on battery. It holds UTC; written from the network's time.
+static i2c_master_dev_handle_t s_rtc;
+static int bcd(int v) { return (v >> 4) * 10 + (v & 15); }
+static int tobcd(int v) { return (v / 10) << 4 | v % 10; }
+static void rtc_init(void)
+{
+    i2c_master_bus_handle_t bus = get_i2c_bus_handle(0);
+    i2c_device_config_t dc = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = 0x51, .scl_speed_hz = 400000};
+    if (!bus || i2c_master_bus_add_device(bus, &dc, &s_rtc) != ESP_OK) { s_rtc = NULL; return; }
+    uint8_t reg = 0x04, r[7];
+    if (i2c_master_transmit_receive(s_rtc, &reg, 1, r, 7, 50) != ESP_OK) { ESP_LOGW(TAG, "clock chip not answering"); s_rtc = NULL; return; }
+    if (r[0] & 0x80) { ESP_LOGI(TAG, "clock chip: time not kept (it lost power), waiting for the network"); return; }
+    struct tm t = {.tm_sec = bcd(r[0] & 0x7F), .tm_min = bcd(r[1] & 0x7F), .tm_hour = bcd(r[2] & 0x3F), .tm_mday = bcd(r[3] & 0x3F),
+                   .tm_mon = bcd(r[5] & 0x1F) - 1, .tm_year = bcd(r[6]) + 100};
+    // UTC into epoch (the TZ is local: count the days ourselves)
+    int y = t.tm_year + 1900, m = t.tm_mon + 1;
+    int64_t days = 365LL * (y - 1970) + (y - 1969) / 4 - (y - 1901) / 100 + (y - 1601) / 400;
+    static const int cum[12] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+    days += cum[m - 1] + t.tm_mday - 1 + (m > 2 && y % 4 == 0 && (y % 100 || y % 400 == 0));
+    int64_t ep = days * 86400 + t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec;
+    if (ep > 1700000000 && time(NULL) < 1700000000) {
+        struct timeval tv = {.tv_sec = (time_t)ep};
+        settimeofday(&tv, NULL);
+        ESP_LOGI(TAG, "clock set from the clock chip (%04d-%02d-%02d %02d:%02d UTC)", y, m, t.tm_mday, t.tm_hour, t.tm_min);
+    }
+}
+static void rtc_write(void)
+{
+    if (!s_rtc) return;
+    time_t now = time(NULL);
+    struct tm t;
+    gmtime_r(&now, &t);
+    uint8_t b[8] = {0x04, tobcd(t.tm_sec), tobcd(t.tm_min), tobcd(t.tm_hour), tobcd(t.tm_mday), t.tm_wday, tobcd(t.tm_mon + 1), tobcd(t.tm_year % 100)};
+    if (i2c_master_transmit(s_rtc, b, sizeof(b), 50) == ESP_OK) ESP_LOGI(TAG, "clock chip set from the network time");
+}
+
+// One line a minute in PSRAM (USB console "conso"), to measure what each state costs on battery: the gauge's
+// %, the voltage, USB or battery, Wi-Fi on, and what the watch shows.
+typedef struct { uint16_t min; int8_t pct; uint8_t st; uint16_t mv; } conso_t;   // st: 1 USB, 2 Wi-Fi, 4 watch face, 8 asleep, 16 talking
+#define CONSO_N 2880   // 48 h
+static conso_t *s_conso;
+static int s_conso_n;
+void conso_dump(void)
+{
+    static const char *const names[4] = {"animation", "watch face", "asleep", "talking"};
+    int mins[4][2] = {{0}}, drop[4][2] = {{0}};   // [state][Wi-Fi], on battery
+    for (int i = 0; i < s_conso_n; i++) {
+        conso_t *c = &s_conso[i];
+        ESP_LOGI("conso", "%5u min %3d %% %4u mV %s%s%s%s%s", c->min, c->pct, c->mv, c->st & 1 ? "USB" : "batt",
+                 c->st & 2 ? " wifi" : "", c->st & 4 ? " face" : "", c->st & 8 ? " asleep" : "", c->st & 16 ? " talking" : "");
+        if (i == 0 || (c->st & 1) || (s_conso[i - 1].st & 1)) continue;
+        conso_t *p = &s_conso[i - 1];
+        int k = p->st & 16 ? 3 : p->st & 8 ? 2 : p->st & 4 ? 1 : 0, w = (p->st & 2) != 0;
+        mins[k][w] += c->min - p->min;
+        drop[k][w] += p->pct - c->pct;
+    }
+    for (int k = 0; k < 4; k++) for (int w = 0; w < 2; w++) if (mins[k][w])
+        ESP_LOGI("conso", "on battery, %s, Wi-Fi %s: %d min, %d %% used, %.1f %%/h", names[k], w ? "on" : "off", mins[k][w], drop[k][w],
+                 drop[k][w] * 60.0 / mins[k][w]);
+}
+
+static uint8_t watch_brightness(bool night);
+// every turn of the display loop and the watch face: USB plugged or not, the battery log, the clock chip
+static void power_check(void)
+{
+    static int last = -1;
+    static bool loaded;
+    if (!loaded) {   // the wrist settings
+        loaded = true;
+        nvs_handle_t h;
+        if (nvs_open("ui", NVS_READONLY, &h) == ESP_OK) {
+            uint16_t f; uint8_t g;
+            if (nvs_get_u16(h, "flick", &f) == ESP_OK && f > 0) motion_set_flick(f);
+            if (nvs_get_u8(h, "glance", &g) == ESP_OK && g > 0 && g <= 60) s_glance_s = g;
+            nvs_close(h);
+        }
+    }
+    bool batt = !on_usb();
+    if (batt != last) {
+        last = batt;
+        s_on_batt = batt;
+        net_set_battery(batt);
+        ESP_LOGI(TAG, "%s", batt ? "battery mode: at rest screen and Wi-Fi off, a flick of the wrist shows the time"
+                                 : "USB power: Wi-Fi always on, screen at his brightness");
+    }
+    int64_t now = esp_timer_get_time();
+    {   // USB: half brightness after 3 min without use; back to full on a touch, the button, speech, a film
+        int64_t use = net_last_activity();
+        if (ui_last_touch_us() > use) use = ui_last_touch_us();
+        if (s_film_use_t > use) use = s_film_use_t;
+        if (net_session_active()) use = now;
+        bool dim = !batt && now - use > USB_DIM_S * 1000000LL;
+        if (dim != s_usb_dim) {
+            s_usb_dim = dim;
+            if (!g_sleep) backlight(g_watch ? watch_brightness(false) : bright_now());
+            ESP_LOGI(TAG, "USB: screen at %d %%", dim ? 50 : 100 * s_bright / 255);
+        }
+    }
+    // USB console "reglage flick N" / "reglage glance S": applied and kept here (NVS from this task's stack)
+    if (g_flick_req > 0 || g_glance_req > 0) {
+        nvs_handle_t h;
+        if (nvs_open("ui", NVS_READWRITE, &h) == ESP_OK) {
+            if (g_flick_req > 0) { motion_set_flick(g_flick_req); nvs_set_u16(h, "flick", g_flick_req); }
+            if (g_glance_req > 0 && g_glance_req <= 60) { s_glance_s = g_glance_req; nvs_set_u8(h, "glance", s_glance_s); }
+            nvs_commit(h); nvs_close(h);
+        }
+        ESP_LOGI(TAG, "settings: flick threshold %d, glance %d s", motion_flick_threshold(), s_glance_s);
+        g_flick_req = g_glance_req = -1;
+    }
+    static int64_t next;
+    if (now < next) return;
+    next = now + 60000000;
+    if (!s_conso) s_conso = heap_caps_calloc(CONSO_N, sizeof(conso_t), MALLOC_CAP_SPIRAM);
+    if (s_conso) {
+        if (s_conso_n == CONSO_N) { memmove(s_conso, s_conso + CONSO_N / 2, CONSO_N / 2 * sizeof(conso_t)); s_conso_n = CONSO_N / 2; }
+        s_conso[s_conso_n++] = (conso_t){.min = now / 60000000, .pct = batt_pct(), .mv = batt_mv(),
+            .st = (batt ? 0 : 1) | (net_wifi_on() ? 2 : 0) | (g_watch ? 4 : 0) | (g_sleep ? 8 : 0) | (net_session_active() ? 16 : 0)};
+    }
+    // the clock chip: set from the network time (SNTP or the relay), then every 6 hours
+    static int64_t rtc_next;
+    if (g_clock_net && now > rtc_next) { rtc_write(); rtc_next = now + 6 * 3600000000LL; }
+}
+#else
+static void power_check(void) {}
+void conso_dump(void) {}
+#endif
+
 // ---------------------------------------------------------------- watch mode
 // Lapinoo still, with the time over him (clockface.c), redrawn once a minute to spare the battery: no
 // animation, Wi-Fi off once the grace after the conversation is over, the microphone not processed, the
@@ -1216,11 +1383,16 @@ static void watch_load(void)
 
 static bool night_time(const struct tm *lt) { return lt->tm_year > 124 && (lt->tm_hour >= 22 || lt->tm_hour < 8); }
 
-// dimmer than in use: 40 % of his brightness by day, 15 % at night (AMOLED: fewer lit pixels, less wear)
+// on USB: his brightness (the picture drifts a few pixels every minute, against AMOLED wear); on battery the
+// screen is off at rest and a glance shows it at 25 % (the 85B keeps its dimmer face: 40 %, 15 % at night)
 static uint8_t watch_brightness(bool night)
 {
-    int v = s_bright * (night ? 15 : 40) / 100;
+#if defined(BOARD_06)
+    return s_on_batt ? GLANCE_BRIGHT : bright_now();
+#else
+    int v = bright_now() * (night ? 15 : 40) / 100;
     return v < 14 ? 14 : v;
+#endif
 }
 
 // the picture behind the time: his office pose by day, asleep at his desk at night (the end of "endort",
@@ -1318,18 +1490,17 @@ static bool films_due(void)
     if (gap && m >= fs_wx_min && m < 21 * 60 && !msg_today("wx_n", &lt) && msg_weather_film("pluie")) return true;
     if (gap && fs_msg_day && m >= fs_msg_min && m < 20 * 60 + 30 && !msg_today("msg_n", &lt) && msg_pick(pick, sizeof(pick))) return true;
     if (s_reply_kind && now >= s_reply_at && m < 22 * 60) return true;
-    if (gap && fs_send_day && m >= fs_send_min && m < 22 * 60 && msg_has_phone() && !msg_today("send_n", &lt)) return true;
+    if (gap && fs_send_day && m >= fs_send_min && m < 22 * 60 && msg_has_phone() && !msg_today("send_n", &lt) && !s_on_batt) return true;
     return false;
 }
 
-static void watch_mode(bool have_sleep)
+static void watch_mode(bool have_sleep, bool rest)   // rest: battery, screen off after a minute (not his home)
 {
     if (g_watch_style >= 0) { s_watch_style = g_watch_style; g_watch_style = -1; }
     if (!s_clock_src) s_clock_src = heap_caps_aligned_alloc(64, FB_W * LCD_H * 2, MALLOC_CAP_SPIRAM);
     if (!s_clock_bg) s_clock_bg = heap_caps_aligned_alloc(64, FB_W * LCD_H * 2, MALLOC_CAP_SPIRAM);
     if (!s_clock_src || !s_clock_bg) { ESP_LOGE(TAG, "watch mode: no memory"); return; }
-    s_watch_home = true;
-    watch_save();
+    if (!rest) { s_watch_home = true; watch_save(); }
     ESP_LOGI(TAG, "watch mode (%s)", s_watch_style == CLOCK_HANDS ? "hands" : "digits");
     net_sleep();             // conversation closed; the Wi-Fi goes off after its grace (a message can still come)
     g_wake_req = false;
@@ -1339,10 +1510,28 @@ static void watch_mode(bool have_sleep)
     while (ui_get_tap(&tap, 0)) {}
     int last_min = -2;
     bool known_was = false;
+    // battery: the screen is off at rest; a flick of the wrist shows the time at 25 % for s_glance_s seconds
+    // (no Wi-Fi, no story, no film: they wait for a touch or the button, which bring Lapinou back)
+    bool lit = true;
+    int64_t glance_until = 0;
+    motion_flick();   // (an old flick does not count)
     for (;;) {
         esp_task_wdt_reset();
+        power_check();
         if (g_wake_req) break;                 // the top button, an alarm, the other character
+        {
+            int64_t tn = esp_timer_get_time();
+            if (s_on_batt && motion_flick()) { if (tn >= glance_until) ESP_LOGI(TAG, "glance: the time for %d s", s_glance_s); glance_until = tn + s_glance_s * 1000000LL; }
+            bool want = !s_on_batt || tn < glance_until;
+            if (want != lit) {
+                lit = want;
+                if (lit) { panel_power(true); last_min = -3; }   // drawn below, then lit
+                else { backlight(0); panel_power(false); ESP_LOGI(TAG, "battery: screen off"); }
+            }
+        }
         if (ui_get_tap(&tap, 250)) {
+            if (!lit) break;                                         // battery, screen off: a touch brings Lapinou
+            if (s_on_batt) glance_until = esp_timer_get_time() + s_glance_s * 1000000LL;
             if (!at_middle(tap.x, tap.y) || tap.y >= LCD_H) break;   // a tap elsewhere: back to Lapinou
             s_watch_style = (s_watch_style + 1) % CLOCK_NSTYLES;      // in the middle: the other face
             ESP_LOGI(TAG, "watch face: %s", s_watch_style == CLOCK_HANDS ? "hands" : "digits");
@@ -1354,11 +1543,12 @@ static void watch_mode(bool have_sleep)
         localtime_r(&now, &lt);
         bool known = lt.tm_year > 124, night = night_time(&lt);
         if (g_watch_style >= 0) { s_watch_style = g_watch_style; g_watch_style = -1; watch_save(); last_min = -2; }
+        if (!lit) continue;
         int cur = known ? lt.tm_min : -1;
         if (cur == last_min && known == known_was) continue;
         bool first = last_min == -2, redraw = last_min == -3;
         static int64_t due_left;   // (a film that could not play: the face waits 15 min before trying again)
-        if (!first && !redraw && (!due_left || esp_timer_get_time() - due_left > 900000000LL) && films_due()) {
+        if (!first && !redraw && !s_on_batt && (!due_left || esp_timer_get_time() - due_left > 900000000LL) && films_due()) {
             due_left = esp_timer_get_time();   // a film of the day: he leaves the face for it
             ESP_LOGI(TAG, "watch face: a film is due");
             s_watch_hold = esp_timer_get_time() + 150000000LL;   // 2.5 min for the Wi-Fi, the relay and the film
@@ -1367,16 +1557,16 @@ static void watch_mode(bool have_sleep)
         }
         last_min = cur; known_was = known;
         // daytime, once the face is up: a story on the hour, a surprise on the quarters (not on a low battery)
-        if (!first && !redraw && known && !night && (batt_pct() < 0 || batt_pct() >= 15 || on_usb())) {
+        if (!first && !redraw && known && !night && !s_on_batt && (batt_pct() < 0 || batt_pct() >= 15 || on_usb())) {
             bool played = false;
             s_story_tapped = false;
             if (lt.tm_min == 0 && story_count() && !s_sfx_on) {
-                backlight(s_bright);
+                backlight(bright_now());
                 stories_told_add(lt.tm_yday);   // counts in the day's stories: the two a day outside watch mode stay two
                 played = play_story();
                 audio_aec_pause(true);
             } else if (lt.tm_min % 15 == 0 && s_extra_pack.f) {
-                backlight(s_bright);
+                backlight(bright_now());
                 s_cur_cat = -2;
                 play(&s_loops[s_key], false);
                 played = play_extra(false);
@@ -1389,13 +1579,14 @@ static void watch_mode(bool have_sleep)
                 night = night_time(&lt);
             }
         }
-        if (s_clock_src_kind != (night && have_sleep ? 1 : 0)) backlight(s_bright);   // he falls asleep, or wakes up
+        if (s_clock_src_kind != (night && have_sleep ? 1 : 0)) backlight(bright_now());   // he falls asleep, or wakes up
         watch_picture(night, have_sleep);
         watch_draw(&lt, known);
         backlight(watch_brightness(night));
         if (first) ESP_LOGI(TAG, "watch face up (%s, %s)", known ? "clock set" : "clock not set yet", night ? "night" : "day");
     }
     g_watch = false;
+    panel_power(true);
     audio_aec_pause(false);
     heap_caps_free(s_clock_src); heap_caps_free(s_clock_bg);   // the face's two pictures: memory back for the rest
     s_clock_src = s_clock_bg = NULL;
@@ -1403,7 +1594,7 @@ static void watch_mode(bool have_sleep)
     while (ui_get_tap(&tap, 0)) {}
     ESP_LOGI(TAG, "watch mode left (%s)", net_session_active() ? "button: talking" : g_ringing ? "alarm" :
              s_watch_hold > esp_timer_get_time() ? "a film" : "tap");
-    backlight(s_bright);
+    backlight(bright_now());
     s_cur_cat = -2;
     if (s_cats != &s_flash_cats) { use_pack(&s_flash_pack); s_cats = &s_flash_cats; s_key = s_cats->key; }
     play(&s_loops[s_key], false);   // back to the rabbit
@@ -1495,6 +1686,9 @@ void app_main(void)
     if (nv == ESP_ERR_NVS_NO_FREE_PAGES || nv == ESP_ERR_NVS_NEW_VERSION_FOUND) { nvs_flash_erase(); nvs_flash_init(); }
     audio_start();
     batt_init();
+#if defined(BOARD_06)
+    rtc_init();
+#endif
     motion_start();
     ESP_LOGI(TAG, "battery %d mV, %d%%, %d mA", batt_mv(), batt_pct(), batt_ma());
     ui_init();
@@ -1549,7 +1743,7 @@ void app_main(void)
         if (nvs_open("ui", NVS_READONLY, &h) == ESP_OK) { uint8_t b; if (nvs_get_u8(h, "bright", &b) == ESP_OK && b >= 25) s_bright = b; nvs_close(h); }
     }
     bar_refresh(true);
-    backlight(s_bright);            // backlight only once the first frame is on the panel
+    backlight(bright_now());        // backlight only once the first frame is on the panel
     sd_bench(s_pack, map_len);   // log SD vs flash read speed (only when a card is mounted)
     net_start();
     xTaskCreatePinnedToCoreWithCaps(sfx_task, "sfx", 4096, NULL, 4, &s_sfx_task, 0, MALLOC_CAP_SPIRAM);
@@ -1558,6 +1752,7 @@ void app_main(void)
     int64_t last_log = 0;
     for (unsigned turn = 0;; turn++) {
         ui_tap_t tap;
+        power_check();
         int64_t now = esp_timer_get_time(), act = net_last_activity();
         if (ui_last_touch_us() > act) act = ui_last_touch_us();
         if (motion_last_move_us() > act) act = motion_last_move_us();
@@ -1576,7 +1771,7 @@ void app_main(void)
                 go = true;
             if (go) {
                 g_watch_req = false;
-                watch_mode(have_sleep);
+                watch_mode(have_sleep, false);
                 continue;
             }
         }
@@ -1585,12 +1780,21 @@ void app_main(void)
             g_sleep_req = false;
             g_sleep = true;
             tap.x = tap.y = -1;
+        } else if (s_on_batt && !net_session_active() && !g_ringing && !net_portal_active() && !s_sfx_on && audio_play_buffered_ms() == 0 &&
+                   now - (ui_last_touch_us() > net_last_activity() ? ui_last_touch_us() : net_last_activity()) > BATT_REST_S * 1000000LL &&
+                   now - s_film_use_t > BATT_REST_S * 1000000LL) {
+            // battery: a minute without a touch, the button or speech (the wrist moving does not count): screen off,
+            // the time on a flick of the wrist
+            ESP_LOGI(TAG, "battery: %d s without use, screen off", BATT_REST_S);
+            watch_mode(have_sleep, true);
+            continue;
         } else if (!net_session_active() && !g_ringing && !net_portal_active() && now - act > AUTO_SLEEP_US && !on_usb()) {
             ESP_LOGI(TAG, "3 min without activity: sleep");
             g_sleep = true;
             tap.x = tap.y = -1;
         } else if (!ui_get_tap(&tap, 0)) tap.x = -2;
         else if (g_ringing) { g_ring_ack = true; continue; }   // a tap stops a ringing alarm, no menu
+        if (tap.x >= 0 && !g_sleep) net_user();   // battery: a tap brings the Wi-Fi back for a minute
         bool lamp = false;   // put to sleep by switching the lamp off: the dark room stays on screen
 #if defined(BOARD_06)
         if (tap.x != -2 && !g_sleep && tap.y >= TOUCH_BAR_Y) {   // the button bar
@@ -1617,7 +1821,7 @@ void app_main(void)
         if (tap.x >= 0 && !g_sleep && tap.ms >= LONG_PRESS_MS && tap.y < LCD_H && s_cats == &s_flash_cats &&
             at_middle(tap.x, tap.y)) {   // a long press in the middle: the watch face (a tap there still touches him)
             ESP_LOGI(TAG, "long press: watch mode");
-            watch_mode(have_sleep);
+            watch_mode(have_sleep, false);
             continue;
         }
         if (tap.x != -2 && !g_sleep) {
@@ -1674,6 +1878,7 @@ void app_main(void)
                 }
                 while (!woken) {   // still image: nothing to draw, the display loop just waits
                     esp_task_wdt_reset();
+                    power_check();
                     if (g_wake_req) woken = true;
                     else if (ui_get_tap(&tap, 100)) woken = true;
                 }
@@ -1682,7 +1887,7 @@ void app_main(void)
                 ESP_LOGI(TAG, "wake");
                 bar_refresh(false);
                 net_wake();   // Wi-Fi joins the strongest access point while the rabbit wakes up
-                lcd_brightness(s_bright);
+                lcd_brightness(bright_now());
                 ui_set_level(ui_level(), false);
                 if (!lamp) sfx_play("reveil");   // birdsong, when the card has it
                 if (lamp) { if (!play_named("rallume")) play(&s_loops[s_key], false); }   // lamp back on
@@ -1903,16 +2108,16 @@ void app_main(void)
                     fs_wx_last_t = fs_film_t = now;
                     msg_today_add("wx_n", &lt);
                     if (play_film(wx)) continue;
-                } else if (gap && fs_msg_day && m >= fs_msg_min && m < 20 * 60 + 30 && net_online() && !msg_today("msg_n", &lt) &&
+                } else if (gap && fs_msg_day && m >= fs_msg_min && m < 20 * 60 + 30 && (net_online() || s_on_batt) && !msg_today("msg_n", &lt) &&
                            msg_pick(pick, sizeof(pick))) {
                     msg_today_add("msg_n", &lt);
                     fs_film_t = now;
                     if (play_message(pick)) continue;
-                } else if (s_reply_kind && now >= s_reply_at && m < 22 * 60 && net_online()) {   // his friend answers
+                } else if (s_reply_kind && now >= s_reply_at && m < 22 * 60 && (net_online() || s_on_batt)) {   // his friend answers
                     s_reply_kind = 0;
                     fs_film_t = now;
                     if (play_message(s_reply_code)) continue;
-                } else if (gap && fs_send_day && m >= fs_send_min && m < 22 * 60 && net_online() && msg_has_phone() &&
+                } else if (gap && fs_send_day && m >= fs_send_min && m < 22 * 60 && net_online() && !s_on_batt && msg_has_phone() &&
                            !msg_today("send_n", &lt)) {   // he writes first
                     msg_today_add("send_n", &lt);
                     if (send_message(esp_random() % 2 ? 'y' : 'b')) { fs_film_t = now; continue; }
